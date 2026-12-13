@@ -10,7 +10,10 @@ const state = {
   logOffset: 0,
   logTimer: null,
   unslothVersion: null,
-  unslothTags: null,
+  unslothRemote: null, // 最近一次「檢查更新」的結果與當時啟用的版本
+  unslothBusy: null, // { kind: "check" | "update" | "rollback" | "activate", slot? }
+  unslothActionError: null,
+  unslothRenderedGpuBusy: null,
 };
 
 const presets = {
@@ -85,7 +88,9 @@ function formatBytes(bytes) {
 
 function formatDate(value) {
   if (!value) return "—";
-  return new Intl.DateTimeFormat("zh-TW", { dateStyle: "short", timeStyle: "short" }).format(new Date(value));
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return new Intl.DateTimeFormat("zh-TW", { dateStyle: "short", timeStyle: "short" }).format(date);
 }
 
 function duration(job) {
@@ -106,7 +111,8 @@ function showView(name) {
   if (name === "jobs") loadJobs();
   if (name === "adapters") loadAdapters();
   if (name === "think") { loadThinkJobs(); loadThinkDatasets(); }
-  if (name === "versions") loadUnslothVersion();
+  // 操作進行中不重新讀取，避免較舊的狀態蓋掉操作結果
+  if (name === "versions") { if (state.unslothBusy) renderUnslothVersion(); else loadUnslothVersion(); }
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
@@ -223,6 +229,7 @@ async function loadHealth() {
     $("#statService").textContent = "Online";
     $("#statRunner").textContent = state.health.runner_available ? "Runner ready" : "Runner missing";
     renderActiveJob();
+    if (state.unslothVersion && state.unslothRenderedGpuBusy !== gpuBusy()) renderUnslothVersion();
   } catch (error) {
     $("#healthDot").className = "status-dot";
     $("#healthText").textContent = "服務異常";
@@ -243,8 +250,7 @@ function renderSystem() {
   const system = state.system;
   const gpu = system.gpus[0];
   $("#sidebarGpu").textContent = gpu ? gpu.name : "未偵測到 NVIDIA GPU";
-  const versions = system.versions;
-  $("#sidebarVersions").textContent = `Unsloth ${versions.unsloth || "—"} · TRL ${versions.trl || "—"}`;
+  renderSidebarVersions();
   $("#statDisk").textContent = `可用 ${formatBytes(system.disk_free)} / ${formatBytes(system.disk_total)}`;
   if (!gpu) {
     $("#statGpuUtil").textContent = "—";
@@ -389,127 +395,347 @@ function gpuBusy() {
   return Boolean(state.health?.active_job || state.health?.active_think_job?.kind === "generate");
 }
 
-async function loadUnslothVersion(checkRemote = false) {
+// ---------------------------------------------------------------------------
+// Unsloth 版本：映像檔內建 + A/B slot（unsloth 與 unsloth_zoo 成對處理）
+// ---------------------------------------------------------------------------
+const unslothSlotOrder = ["image", "A", "B"];
+const unslothSlotNames = { image: "映像檔內建", A: "Slot A", B: "Slot B" };
+const patchStatusNames = { applied: "已套用", included_upstream: "上游已包含" };
+const versionButtonLabels = {
+  check: ["檢查更新", "檢查中..."],
+  update: ["更新至最新版", "更新中，可能需要數分鐘..."],
+  rollback: ["退回上一個版本", "退回中..."],
+};
+
+function slotName(slot) {
+  return unslothSlotNames[slot] || String(slot ?? "—");
+}
+
+function unslothComponentNames(version) {
+  const names = (version?.components || []).map((item) => item?.name).filter(Boolean);
+  return names.length ? names : ["unsloth", "unsloth_zoo"];
+}
+
+function unslothSlotMeta(version, slot) {
+  return slot === "A" || slot === "B" ? version?.slots?.[slot] || null : null;
+}
+
+// 純文字描述，給 confirm 與提示用（不進 innerHTML）
+function unslothSlotLabel(version, slot) {
+  if (!slot) return "上一個版本";
+  if (slot === "image") {
+    const core = version?.image_versions?.unsloth;
+    return core ? `映像檔內建（unsloth ${core}）` : "映像檔內建";
+  }
+  const core = unslothSlotMeta(version, slot)?.components?.unsloth;
+  const detail = [core?.version, core?.short_commit].filter(Boolean).join(" · ");
+  return detail ? `${slotName(slot)}（unsloth ${detail}）` : slotName(slot);
+}
+
+// 更新會建置到沒在使用的 slot，由伺服器回報是哪一個
+function unslothUpdateTarget(version) {
+  return unslothSlotOrder.includes(version?.update_target) ? version.update_target : null;
+}
+
+function unslothActiveKey(version) {
+  const slot = version?.active_slot;
+  const meta = unslothSlotMeta(version, slot);
+  if (!meta) return String(slot);
+  return [slot, ...unslothComponentNames(version).map((name) => meta.components?.[name]?.commit || "")].join(":");
+}
+
+function setUnslothVersion(version) {
+  state.unslothVersion = version;
+  if (version && ("latest" in version || "update_available" in version)) {
+    state.unslothRemote = {
+      latest: version.latest || {},
+      updateAvailable: Boolean(version.update_available),
+      basis: unslothActiveKey(version),
+      checkedAt: new Date(),
+    };
+  }
+}
+
+// 遠端檢查只對當時啟用的版本有效；切換後只有目前 slot 正好是遠端最新 commit 時才能確定不必更新
+function unslothRemoteState(version) {
+  const remote = state.unslothRemote;
+  if (!remote || !version) return null;
+  if (unslothActiveKey(version) === remote.basis) return { ...remote, known: true };
+  const meta = unslothSlotMeta(version, version.active_slot);
+  const upToDate = Boolean(meta) && unslothComponentNames(version).every((name) => {
+    const latest = remote.latest[name]?.commit;
+    return latest && meta.components?.[name]?.commit === latest;
+  });
+  return { ...remote, updateAvailable: false, known: upToDate };
+}
+
+async function loadUnslothVersion({ checkRemote = false, quiet = false } = {}) {
   try {
-    state.unslothVersion = await api(`/api/unsloth/version${checkRemote ? "?check_remote=true" : ""}`);
+    setUnslothVersion(await api(`/api/unsloth/version${checkRemote ? "?check_remote=true" : ""}`));
     renderUnslothVersion();
+    renderSidebarVersions();
     if (checkRemote) {
-      toast(state.unslothVersion.update_available ? "偵測到新版本，可以更新" : "已是遠端最新版本");
+      const version = state.unslothVersion;
+      if (!version.available) toast(version.error || "Unsloth 版本管理無法使用", true);
+      else toast(version.update_available ? "偵測到新版本，可以更新" : "已是上游最新版本");
     }
   } catch (error) {
+    if (quiet) return;
+    if (checkRemote) {
+      toast(`無法檢查上游版本：${error.message}`, true);
+      return;
+    }
     $("#unslothVersionNotice").textContent = `無法讀取版本資訊：${error.message}`;
     toast(error.message, true);
   }
 }
 
+function setVersionButton(selector, kind, disabled) {
+  const button = $(selector);
+  const running = state.unslothBusy?.kind === kind;
+  button.disabled = disabled;
+  button.classList.toggle("is-busy", running);
+  button.setAttribute("aria-busy", String(running));
+  button.textContent = versionButtonLabels[kind][running ? 1 : 0];
+}
+
 function renderUnslothVersion() {
   const version = state.unslothVersion;
+  const busy = Boolean(state.unslothBusy);
+  const gpu = gpuBusy();
+  state.unslothRenderedGpuBusy = gpu;
+  const available = Boolean(version?.available);
+  // version.busy：伺服器上有版本操作在跑，但不是這個分頁送出的（例如更新途中重新整理了頁面）
+  const locked = busy || gpu || !available || Boolean(version?.busy);
+  const remote = available ? unslothRemoteState(version) : null;
+
+  $("#refreshVersionButton").disabled = busy;
+  setVersionButton("#checkVersionButton", "check", busy || Boolean(version && !available));
+  setVersionButton("#updateVersionButton", "update", locked || !(remote?.updateAvailable || version.patch_update_available));
+  setVersionButton("#rollbackVersionButton", "rollback", locked || !version.rollback_available);
   if (!version) return;
-  if (!version.available) {
-    $("#unslothCommit").textContent = "—";
-    $("#unslothSubject").textContent = "找不到 git 原始碼";
-    $("#unslothVersionNotice").textContent = version.error || "Unsloth 原始碼不可用。";
-    $("#updateVersionButton").disabled = true;
-    $("#rollbackVersionButton").disabled = true;
+
+  $("#unslothVersionNotice").textContent = unslothNotice(version);
+  if (!available) {
+    $("#unslothSummary").innerHTML = `<div class="version-commit"><span>下一個訓練任務使用</span><strong>—</strong><small>版本管理無法使用</small></div>`;
+    $("#unslothSlots").innerHTML = '<div class="empty-state">無法讀取 slot 狀態。</div>';
+    $("#unslothPatches").innerHTML = '<div class="empty-state">無法讀取受管 patch。</div>';
+    $("#unslothActionHint").textContent = "";
     return;
   }
-  const label = version.pinned_tag || version.branch || "detached";
-  $("#unslothCommit").textContent = `${version.short_commit} · ${label}`;
-  $("#unslothSubject").textContent = version.subject || "—";
-  $("#unslothTracking").textContent = `${label} · ${version.tracking}`;
-  const pkg = version.package_version ? `套件 ${version.package_version} · ` : "";
-  $("#unslothCommitTime").textContent = `${pkg}${formatDate(version.committed_at)}`;
+  $("#unslothActionHint").textContent = unslothActionHint(version, remote);
+  renderUnslothSummary(version, remote);
+  renderUnslothSlots(version, locked);
+  renderUnslothPatches(version);
+}
 
-  if ("update_available" in version) {
-    $("#unslothLatest").textContent = version.latest_short_commit;
-    $("#unslothUpdateState").textContent = version.update_available ? "有新版本可更新" : "已是最新版本";
+function unslothNotice(version) {
+  if (!version.available) return version.error || "Unsloth 版本管理無法使用。";
+  if (state.unslothBusy?.kind === "update") {
+    return "正在更新：抓取 unsloth 與 unsloth_zoo 的最新 main、建置、套用 patch 並執行 import 測試。第一次可能需要數分鐘，完成前無法進行其他操作。";
   }
-  $("#updateVersionButton").disabled = !version.update_available || gpuBusy();
-  $("#rollbackVersionButton").disabled = !version.rollback_available || gpuBusy();
+  if (version.busy && !state.unslothBusy) return "伺服器正在更新或切換 Unsloth 版本，完成前無法進行其他操作；稍後按「重新整理」查看結果。";
+  if (state.unslothActionError) return `上一次操作失敗，目前使用的版本沒有改變：${state.unslothActionError}`;
+  if (gpuBusy()) return "GPU 任務執行中；為避免影響進行中的任務，暫時無法更新或切換版本。";
+  if (version.patch_update_available) return "patch 有變動，更新後會以新的 patch 重建。";
+  if (version.rollback_available && version.previous_slot) return `可退回上一個版本：${unslothSlotLabel(version, version.previous_slot)}。`;
+  return "更新會建置到沒在使用的 slot，通過 import 測試才會啟用，失敗時版本不變。切換在下一個訓練任務生效，已完成的訓練不受影響。";
+}
 
-  const dirtyBox = $("#unslothDirtyFiles");
-  dirtyBox.hidden = !version.dirty;
-  if (version.dirty) dirtyBox.textContent = `未提交的修改：\n${version.dirty_files.join("\n")}`;
+function unslothActionHint(version, remote) {
+  if (!remote?.updateAvailable && !version.patch_update_available) {
+    return remote?.known ? "" : "先按「檢查更新」確認上游有沒有新版本。";
+  }
+  const target = unslothUpdateTarget(version);
+  const built = ["A", "B"].filter((slot) => unslothSlotMeta(version, slot));
+  if (target) return `更新會建置到 ${slotName(target)}${built.includes(target) ? "，並覆蓋其中現有的版本" : ""}。`;
+  return `更新會建置到 Slot A 或 Slot B${built.length ? "，可能覆蓋其中現有的版本" : ""}。`;
+}
 
-  let notice;
-  if (gpuBusy()) notice = "訓練任務執行中；為避免影響進行中的任務，暫時無法切換版本。";
-  else if (version.dirty) notice = "原始碼有未提交的修改，切換版本前請先處理（可在容器或宿主機操作 git）。";
-  else if (version.rollback_available) notice = `可退回上一個版本 ${version.previous_short_commit}（${version.previous_subject || "—"}）。`;
-  else notice = "切換版本會立即改變掛載的原始碼；已完成訓練不受影響，下一個任務使用新版本。";
-  $("#unslothVersionNotice").textContent = notice;
+function renderUnslothSummary(version, remote) {
+  const slot = version.active_slot;
+  const meta = unslothSlotMeta(version, slot);
+  const switched = version.updated_at ? `切換於 ${formatDate(version.updated_at)}` : "尚未切換過";
+  const cells = [`<div class="version-commit"><span>下一個訓練任務使用</span><strong>${escapeHtml(slotName(slot))}</strong><small>${escapeHtml(switched)}</small></div>`];
+  unslothComponentNames(version).forEach((name) => {
+    if (slot === "image") {
+      cells.push(`<div class="version-meta"><span>${escapeHtml(name)}</span><strong>${escapeHtml(version.image_versions?.[name] || "版本未知")}</strong><small>映像檔內建，沒有 commit 資訊</small></div>`);
+      return;
+    }
+    const component = meta?.components?.[name];
+    const head = [component?.version, component?.short_commit].filter(Boolean).join(" · ") || "—";
+    cells.push(`<div class="version-meta"><span>${escapeHtml(name)}</span><strong title="${escapeHtml(head)}">${escapeHtml(head)}</strong><small title="${escapeHtml(component?.subject || "")}">${escapeHtml(component?.subject || "—")}</small><small>${escapeHtml(formatDate(component?.committed_at))}</small></div>`);
+  });
+  cells.push(unslothRemoteCell(version, remote));
+  $("#unslothSummary").innerHTML = cells.join("");
+}
+
+function unslothRemoteCell(version, remote) {
+  const branches = [...new Set((version.components || []).map((item) => item?.branch).filter(Boolean))];
+  const label = `上游最新版（${branches.join("／") || "main"}）`;
+  if (!remote) {
+    return `<div class="version-meta"><span>${escapeHtml(label)}</span><strong>尚未檢查</strong><small>按「檢查更新」向上游查詢最新 commit</small></div>`;
+  }
+  const meta = unslothSlotMeta(version, version.active_slot);
+  const lines = unslothComponentNames(version).map((name) => {
+    const latest = remote.latest[name];
+    const current = meta?.components?.[name]?.commit;
+    const newer = Boolean(latest?.commit && current && current !== latest.commit);
+    return `<small>${escapeHtml(name)} ${escapeHtml(latest?.short_commit || "—")}${newer ? "（有新 commit）" : ""}</small>`;
+  }).join("");
+  const status = !remote.known ? "版本已切換，請重新檢查" : remote.updateAvailable ? "有新版本可更新" : "已是最新版本";
+  return `<div class="version-meta"><span>${escapeHtml(label)}</span><strong>${status}</strong>${lines}<small>檢查於 ${escapeHtml(formatDate(remote.checkedAt))}</small></div>`;
+}
+
+function unslothComponentHtml(name, component) {
+  if (!component) {
+    return `<section class="slot-component"><div class="slot-component-head"><code>${escapeHtml(name)}</code><span>—</span></div></section>`;
+  }
+  const patches = Array.isArray(component.patches) ? component.patches : [];
+  const patchHtml = patches.length
+    ? `<ul class="patch-list">${patches.map((patch) => {
+      const status = patch?.status;
+      return `<li><code title="${escapeHtml(patch?.name)}">${escapeHtml(patch?.name)}</code><span class="status-badge${status === "applied" ? " completed" : ""}">${escapeHtml(patchStatusNames[status] || status || "—")}</span></li>`;
+    }).join("")}</ul>`
+    : '<p class="slot-note">沒有套用 patch</p>';
+  return `<section class="slot-component">
+    <div class="slot-component-head"><code>${escapeHtml(name)}</code><span>${escapeHtml(component.version || "—")}</span></div>
+    <p class="slot-subject" title="${escapeHtml(component.subject || "")}">${escapeHtml(component.subject || "—")}</p>
+    <div class="slot-component-meta"><span title="${escapeHtml(component.commit || "")}">${escapeHtml(component.short_commit || "—")}</span><span>${escapeHtml(formatDate(component.committed_at))}</span></div>
+    ${patchHtml}
+  </section>`;
+}
+
+function renderUnslothSlots(version, locked) {
+  const names = unslothComponentNames(version);
+  $("#unslothSlots").innerHTML = unslothSlotOrder.map((slot) => {
+    const active = version.active_slot === slot;
+    const meta = unslothSlotMeta(version, slot);
+    const exists = slot === "image" || Boolean(meta);
+    const badges = [
+      active ? '<span class="status-badge completed">使用中</span>' : "",
+      version.previous_slot === slot ? '<span class="status-badge">上一個版本</span>' : "",
+      exists ? "" : '<span class="status-badge">尚未建置</span>',
+    ].join("");
+    let body;
+    if (slot === "image") {
+      body = `<dl class="slot-versions">${names.map((name) => `<div><dt>${escapeHtml(name)}</dt><dd>${escapeHtml(version.image_versions?.[name] || "版本未知")}</dd></div>`).join("")}</dl>`;
+    } else if (meta) {
+      body = names.map((name) => unslothComponentHtml(name, meta.components?.[name])).join("");
+    } else {
+      body = '<div class="empty-state">尚未建置。「更新至最新版」會建置到沒在使用的 slot。</div>';
+    }
+    const activating = state.unslothBusy?.kind === "activate" && state.unslothBusy.slot === slot;
+    const button = exists && !active
+      ? `<button class="secondary${activating ? " is-busy" : ""}" data-activate-slot="${escapeHtml(slot)}" aria-busy="${activating}"${locked ? " disabled" : ""}>${activating ? "切換中..." : "啟用"}</button>`
+      : "";
+    const foot = slot === "image" ? "隨 Docker 映像檔安裝，重建映像檔才會改變" : meta ? `建置於 ${formatDate(meta.built_at)}` : "";
+    return `<article class="slot-card${active ? " active" : ""}">
+      <div class="slot-card-head"><h2>${escapeHtml(slotName(slot))}</h2><div class="slot-badges">${badges}</div></div>
+      ${body}
+      ${foot || button ? `<div class="slot-card-foot"><small>${escapeHtml(foot)}</small>${button}</div>` : ""}
+    </article>`;
+  }).join("");
+}
+
+function renderUnslothPatches(version) {
+  const patches = version.patches || {};
+  const names = [...new Set([...unslothComponentNames(version), ...Object.keys(patches)])];
+  const total = names.reduce((sum, name) => sum + (Array.isArray(patches[name]) ? patches[name].length : 0), 0);
+  if (!total) {
+    $("#unslothPatches").innerHTML = '<div class="empty-state">目前沒有受管 patch。</div>';
+    return;
+  }
+  $("#unslothPatches").innerHTML = names.map((name) => {
+    const files = Array.isArray(patches[name]) ? patches[name] : [];
+    const list = files.length
+      ? `<ul class="patch-list">${files.map((file) => `<li><code title="${escapeHtml(file)}">${escapeHtml(file)}</code></li>`).join("")}</ul>`
+      : '<p class="slot-note">沒有 patch</p>';
+    return `<div class="patch-group"><div class="patch-group-head"><code>${escapeHtml(name)}</code><span>${files.length} 個</span></div>${list}</div>`;
+  }).join("");
+}
+
+function activeUnslothLabel() {
+  const version = state.unslothVersion;
+  if (!version?.available) return null;
+  const slot = version.active_slot;
+  if (slot === "A" || slot === "B") {
+    const core = unslothSlotMeta(version, slot)?.components?.unsloth;
+    return `${core?.version || core?.short_commit || "—"}（${slotName(slot)}）`;
+  }
+  return version.image_versions?.unsloth || null;
+}
+
+function renderSidebarVersions() {
+  if (!state.system) return;
+  const versions = state.system.versions || {};
+  $("#sidebarVersions").textContent = `Unsloth ${activeUnslothLabel() || versions.unsloth || "—"} · TRL ${versions.trl || "—"}`;
 }
 
 async function checkUnslothUpdate() {
-  const button = $("#checkVersionButton");
-  button.disabled = true;
-  button.textContent = "檢查中...";
-  try { await loadUnslothVersion(true); }
-  finally { button.disabled = false; button.textContent = "檢查更新"; }
+  if (state.unslothBusy) return;
+  state.unslothBusy = { kind: "check" };
+  state.unslothActionError = null;
+  renderUnslothVersion();
+  try { await loadUnslothVersion({ checkRemote: true }); }
+  finally {
+    state.unslothBusy = null;
+    renderUnslothVersion();
+  }
 }
 
-async function versionAction(path, payload, confirmMessage) {
-  if (confirmMessage && !window.confirm(confirmMessage)) return;
+async function versionAction(busy, path, payload, confirmMessage) {
+  if (state.unslothBusy || gpuBusy()) return;
+  if (!window.confirm(confirmMessage)) return;
+  state.unslothBusy = busy;
+  state.unslothActionError = null;
+  renderUnslothVersion();
   try {
     const result = await api(path, { method: "POST", body: JSON.stringify(payload) });
-    state.unslothVersion = result;
+    setUnslothVersion(result);
+    toast(result.message || (result.changed ? "版本已切換" : "版本沒有變更"));
+  } catch (error) {
+    state.unslothActionError = error.message;
+    toast(error.message, true);
+    await loadUnslothVersion({ quiet: true }); // 失敗後重新讀取實際狀態
+  } finally {
+    state.unslothBusy = null;
     renderUnslothVersion();
-    toast(result.message || "完成");
-  } catch (error) { toast(error.message, true); }
+    renderSidebarVersions();
+  }
 }
 
 function updateUnsloth() {
+  const version = state.unslothVersion;
+  const target = unslothUpdateTarget(version);
+  const where = target ? slotName(target) : "Slot A 或 Slot B（由伺服器挑沒在使用的）";
+  const overwrite = target && unslothSlotMeta(version, target) ? `\n${slotName(target)} 現有的版本會被覆蓋：${unslothSlotLabel(version, target)}。` : "";
   versionAction(
+    { kind: "update" },
     "/api/unsloth/version/update",
     { confirmation: "UPDATE" },
-    "確定更新 Unsloth 至遠端最新版？下一個訓練任務將使用新版本。",
+    `確定把 unsloth 與 unsloth_zoo 更新至上游最新版？\n\n會建置到 ${where}，套用受管 patch 並通過 import 測試後才啟用；失敗時目前版本不變。${overwrite}\n第一次可能需要數分鐘。`,
   );
 }
 
 function rollbackUnsloth() {
+  const version = state.unslothVersion;
   versionAction(
+    { kind: "rollback" },
     "/api/unsloth/version/rollback",
     { confirmation: "ROLLBACK" },
-    "確定退回上一個 Unsloth 版本？",
+    `確定退回「${unslothSlotLabel(version, version?.previous_slot)}」？下一個訓練任務起生效。`,
   );
 }
 
-function pinUnsloth(ref) {
-  const value = (ref || $("#unslothRefInput").value).trim();
-  if (!value) { toast("請輸入 tag、branch 或 commit", true); return; }
+function activateUnslothSlot(slot) {
+  if (!unslothSlotOrder.includes(slot)) return;
   versionAction(
-    "/api/unsloth/version/checkout",
-    { confirmation: "CHECKOUT", ref: value },
-    `確定切換 Unsloth 至「${value}」？`,
+    { kind: "activate", slot },
+    "/api/unsloth/version/activate",
+    { confirmation: "ACTIVATE", slot },
+    `確定改用「${unslothSlotLabel(state.unslothVersion, slot)}」？下一個訓練任務起生效，不需重建映像檔。`,
   );
-}
-
-async function loadUnslothTags() {
-  const button = $("#loadTagsButton");
-  button.disabled = true;
-  button.textContent = "載入中...";
-  try {
-    const result = await api("/api/unsloth/version/tags");
-    state.unslothTags = result.tags;
-    renderUnslothTags();
-  } catch (error) { toast(error.message, true); }
-  finally { button.disabled = false; button.textContent = "重新載入清單"; }
-}
-
-function renderUnslothTags() {
-  const list = $("#unslothTagList");
-  if (!state.unslothTags?.length) {
-    list.innerHTML = '<div class="empty-state">遠端沒有 release tag。</div>';
-    return;
-  }
-  const current = state.unslothVersion?.pinned_tag;
-  list.innerHTML = state.unslothTags.map((tag) => `<div class="tag-row${tag.name === current ? " current" : ""}">
-    <code>${escapeHtml(tag.name)}</code>
-    <span>${escapeHtml(tag.commit)}</span>
-    ${tag.name === current
-      ? '<span class="status-badge completed">目前版本</span>'
-      : `<button class="secondary tag-switch" data-ref="${escapeHtml(tag.name)}">切換</button>`}
-  </div>`).join("");
-  $$(".tag-switch").forEach((button) => button.addEventListener("click", () => pinUnsloth(button.dataset.ref)));
 }
 
 async function submitTraining(event) {
@@ -800,13 +1026,14 @@ function bindEvents() {
   $("#retryButton").addEventListener("click", retrySelected);
   $("#loadConfigButton").addEventListener("click", () => { if (state.selectedJobId) applyJobConfig(state.selectedJobId); });
   $("#historyApplyButton").addEventListener("click", () => { const id = $("#historySelect").value; if (id) applyJobConfig(id); });
-  $("#refreshVersionButton").addEventListener("click", () => loadUnslothVersion());
+  $("#refreshVersionButton").addEventListener("click", () => { state.unslothActionError = null; loadUnslothVersion(); });
   $("#checkVersionButton").addEventListener("click", checkUnslothUpdate);
   $("#updateVersionButton").addEventListener("click", updateUnsloth);
   $("#rollbackVersionButton").addEventListener("click", rollbackUnsloth);
-  $("#pinVersionButton").addEventListener("click", () => pinUnsloth());
-  $("#unslothRefInput").addEventListener("keydown", (event) => { if (event.key === "Enter") pinUnsloth(); });
-  $("#loadTagsButton").addEventListener("click", loadUnslothTags);
+  $("#unslothSlots").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-activate-slot]");
+    if (button && !button.disabled) activateUnslothSlot(button.dataset.activateSlot);
+  });
   $("#refreshThink").addEventListener("click", () => { loadThinkJobs(); loadThinkDatasets(); });
   $("#thinkForm").addEventListener("submit", submitThinkGenerate);
   $("#ollamaCheckButton").addEventListener("click", checkOllama);
@@ -819,7 +1046,8 @@ async function initialize() {
   bindEvents();
   updateDatasetFields();
   updateSummary();
-  await Promise.all([loadHealth(), loadSystem(), loadJobs(), loadAdapters()]);
+  // 版本狀態只讀本機資料；先載入讓側欄顯示下一個任務實際使用的 Unsloth
+  await Promise.all([loadHealth(), loadSystem(), loadJobs(), loadAdapters(), loadUnslothVersion({ quiet: true })]);
   setInterval(async () => { await Promise.all([loadHealth(), loadSystem()]); }, 8000);
 }
 

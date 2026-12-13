@@ -1,13 +1,26 @@
+import json
+import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 
 import webui.main as webui_main
 from webui.main import JobManager, TrainingRequest, app, safe_slug
+from webui.unsloth_version import UnslothVersionManager
 
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def unsloth_versions(tmp_path, monkeypatch):
+    """版本管理的狀態檔與 slot 放在 tmp_path，不碰真正的 webui-data。"""
+    versions = UnslothVersionManager(tmp_path / "unsloth-data", tmp_path / "patches")
+    monkeypatch.setattr(webui_main, "unsloth_version_manager", versions)
+    return versions
 
 
 def test_index_and_health_are_available():
@@ -91,3 +104,95 @@ print("fake training complete", flush=True)
     assert completed.status == "completed"
     assert "fake training complete" in local_manager.log(job.id, 0)[0]
     assert (Path(completed.output_directory) / "adapter" / "adapter_config.json").is_file()
+
+
+def run_fake_job(tmp_path, monkeypatch, runner_source: str):
+    work_dir = tmp_path / "work"
+    jobs_dir = tmp_path / "jobs"
+    output_dir = tmp_path / "outputs"
+    for directory in (work_dir, jobs_dir, output_dir):
+        directory.mkdir()
+    runner = work_dir / "fake_runner.py"
+    runner.write_text(runner_source, encoding="utf-8")
+    monkeypatch.setattr(webui_main, "WORK_DIR", work_dir)
+    monkeypatch.setattr(webui_main, "JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(webui_main, "OUTPUT_DIR", output_dir)
+    monkeypatch.setattr(webui_main, "RUNNER", runner)
+
+    local_manager = JobManager()
+    job = local_manager.create(TrainingRequest(output_name="test-run"))
+    deadline = time.monotonic() + 5
+    while local_manager.get(job.id).status in ("queued", "running") and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return local_manager, local_manager.get(job.id)
+
+
+PRINT_UNSLOTH_ENVIRONMENT = """\
+import json
+import os
+
+print(json.dumps({key: os.environ.get(key) for key in ("PYTHONPATH", "UNSLOTH_COMPILE_LOCATION")}), flush=True)
+"""
+
+
+def test_unsloth_version_starts_on_the_image_build():
+    status = client.get("/api/unsloth/version").json()
+    assert status["active_slot"] == "image"
+    assert status["slots"] == {"A": None, "B": None}
+    assert status["rollback_available"] is False
+    assert set(status["image_versions"]) == {"unsloth", "unsloth_zoo"}
+
+
+def test_unsloth_version_actions_check_confirmation_and_target():
+    activate = "/api/unsloth/version/activate"
+    assert client.post(activate, json={"confirmation": "UPDATE", "slot": "A"}).status_code == 400
+    assert client.post(activate, json={"confirmation": "ACTIVATE"}).status_code == 400
+    assert client.post(activate, json={"confirmation": "ACTIVATE", "slot": "C"}).status_code == 422
+    # 還沒建置過的 slot、沒有上一個版本，都是 409 而不是切過去
+    assert client.post(activate, json={"confirmation": "ACTIVATE", "slot": "A"}).status_code == 409
+    assert client.post("/api/unsloth/version/rollback", json={"confirmation": "ROLLBACK"}).status_code == 409
+    assert client.post("/api/unsloth/version/update", json={"confirmation": "ROLLBACK"}).status_code == 400
+    assert client.get("/api/unsloth/version").json()["active_slot"] == "image"
+
+
+def test_unsloth_version_cannot_switch_while_training(monkeypatch):
+    monkeypatch.setattr(webui_main.manager, "list", lambda: [SimpleNamespace(status="running")])
+    response = client.post("/api/unsloth/version/activate", json={"confirmation": "ACTIVATE", "slot": "image"})
+    assert response.status_code == 409
+    assert "訓練任務執行中" in response.json()["detail"]
+
+
+def test_job_on_the_image_build_keeps_the_environment(tmp_path, monkeypatch):
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.delenv("UNSLOTH_COMPILE_LOCATION", raising=False)
+    local_manager, job = run_fake_job(tmp_path, monkeypatch, PRINT_UNSLOTH_ENVIRONMENT)
+    assert json.loads(local_manager.log(job.id, 0)[0]) == {"PYTHONPATH": None, "UNSLOTH_COMPILE_LOCATION": None}
+    assert job.unsloth_runtime == {"slot": "image", "components": {}}
+
+
+def test_job_runs_with_the_active_slot(tmp_path, monkeypatch, unsloth_versions):
+    components = {"unsloth": {"commit": "a" * 40, "short_commit": "aaaaaaa", "version": "2026.12.1"}}
+    monkeypatch.setattr(
+        unsloth_versions, "runtime_info",
+        lambda: {"slot": "B", "pythonpath": "/slots/B/site", "components": components},
+    )
+    monkeypatch.setenv("PYTHONPATH", "/already/there")
+    local_manager, job = run_fake_job(tmp_path, monkeypatch, PRINT_UNSLOTH_ENVIRONMENT)
+    assert json.loads(local_manager.log(job.id, 0)[0]) == {
+        "PYTHONPATH": "/slots/B/site" + os.pathsep + "/already/there",
+        "UNSLOTH_COMPILE_LOCATION": os.path.join("unsloth_compiled_cache", "slot-B"),
+    }
+    assert job.unsloth_runtime == {"slot": "B", "components": components}
+    # 儀表板顯示的是下一個任務會用的版本，不是映像檔內建的
+    assert client.get("/api/system").json()["versions"]["unsloth"] == "2026.12.1"
+
+
+def test_job_fails_instead_of_training_on_another_version(tmp_path, monkeypatch, unsloth_versions):
+    def missing_slot():
+        raise RuntimeError("Unsloth slot A 已遺失")
+
+    monkeypatch.setattr(unsloth_versions, "runtime_info", missing_slot)
+    local_manager, job = run_fake_job(tmp_path, monkeypatch, PRINT_UNSLOTH_ENVIRONMENT)
+    assert job.status == "failed"
+    assert "slot A 已遺失" in job.error
+    assert local_manager.log(job.id, 0)[0] == ""

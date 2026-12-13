@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Unsloth LoRA and QLoRA training workspace">
   <title>LoRA Forge</title>
-  <link rel="stylesheet" href="/static/styles.css?v=6">
+  <link rel="stylesheet" href="/static/styles.css?v=7">
 </head>
 <body>
   <header class="topbar">
@@ -278,44 +278,38 @@
           <div>
             <p class="eyebrow">UPSTREAM SOURCE</p>
             <h1>Unsloth 版本管理</h1>
-            <p class="page-subtitle">Editable install 直接指向掛載的原始碼；更新或切換版本後，下一個訓練任務即生效，不需重建映像檔。</p>
+            <p class="page-subtitle">訓練預設使用映像檔內建的 Unsloth。更新時會把 unsloth 與 unsloth_zoo 的 main 一起建置到沒在使用的 Slot A／B，套用受管 patch 並通過 import 測試後才啟用；三個版本隨時可以切換，下一個訓練任務即生效，不需重建映像檔。</p>
           </div>
           <button class="secondary" id="refreshVersionButton">重新整理</button>
         </div>
 
         <section class="panel">
-          <div class="version-summary">
-            <div class="version-commit"><span>目前 commit</span><strong id="unslothCommit">—</strong><small id="unslothSubject">正在讀取...</small></div>
-            <div class="version-meta"><span>版本／來源</span><strong id="unslothTracking">—</strong><small id="unslothCommitTime">—</small></div>
-            <div class="version-meta"><span>遠端最新版</span><strong id="unslothLatest">尚未檢查</strong><small id="unslothUpdateState">按下檢查更新以連線 GitHub</small></div>
+          <div class="version-summary" id="unslothSummary">
+            <div class="version-commit"><span>下一個訓練任務使用</span><strong>—</strong><small>正在讀取...</small></div>
           </div>
           <div class="notice" id="unslothVersionNotice">版本資訊載入中。</div>
-          <pre class="version-dirty" id="unslothDirtyFiles" hidden></pre>
         </section>
 
         <div class="version-actions">
+          <p class="version-actions-hint" id="unslothActionHint"></p>
           <button class="secondary" id="checkVersionButton">檢查更新</button>
           <button class="primary" id="updateVersionButton" disabled>更新至最新版</button>
           <button class="danger" id="rollbackVersionButton" disabled>退回上一個版本</button>
         </div>
 
+        <div class="panel-heading versions-heading"><div><p class="eyebrow">VERSION SLOTS</p><h2>可切換的版本</h2><p>按「啟用」改用該版本；尚未建置的 slot 會在下次更新時建置。</p></div></div>
+        <div class="slot-grid" id="unslothSlots"><div class="empty-state">正在讀取...</div></div>
+
         <section class="panel">
-          <div class="panel-heading">
-            <div><p class="eyebrow">PINNED RELEASE</p><h2>釘選特定版本</h2><p>切換至官方 release tag、branch 或 commit，用於重現既有訓練結果。</p></div>
-            <button class="secondary" id="loadTagsButton">載入 release 清單</button>
-          </div>
-          <div class="version-pin-row">
-            <input id="unslothRefInput" placeholder="例如 2026.7.1、main 或 commit SHA" maxlength="120" spellcheck="false">
-            <button class="secondary" id="pinVersionButton">切換</button>
-          </div>
-          <div class="tag-list" id="unslothTagList"><div class="empty-state">尚未載入 release 清單。</div></div>
+          <div class="panel-heading"><div><p class="eyebrow">MANAGED PATCHES</p><h2>受管 patch</h2><p>專案目前保存的 patch；更新時會套用到新建置的 slot，已被上游合併的會標示為「上游已包含」。</p></div></div>
+          <div class="patch-groups" id="unslothPatches"><div class="empty-state">正在讀取...</div></div>
         </section>
       </section>
     </main>
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=6" defer></script>
+  <script src="/static/app.js?v=7" defer></script>
 </body>
 </html>
 

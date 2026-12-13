@@ -39,17 +39,7 @@ THINK_SCRIPT = Path(os.getenv("APP_THINK_SCRIPT", WORK_DIR / "rationalize_think.
 DATASETS_DIR = WORK_DIR / "datasets"
 THINK_JOBS_DIR = DATA_DIR / "think_jobs"
 OLLAMA_URL = os.getenv("APP_OLLAMA_URL", "http://host.docker.internal:11434")
-
-
-def default_unsloth_dir() -> Path:
-    configured = os.getenv("APP_UNSLOTH_DIR")
-    if configured:
-        return Path(configured)
-    container_path = Path("/opt/unsloth-src")
-    return container_path if container_path.exists() else ROOT / "unsloth"
-
-
-UNSLOTH_DIR = default_unsloth_dir()
+UNSLOTH_PATCH_DIR = Path(os.getenv("APP_UNSLOTH_PATCH_DIR", ROOT / "patches")).resolve()
 
 for directory in (DATA_DIR, JOBS_DIR, OUTPUT_DIR, THINK_JOBS_DIR):
     directory.mkdir(parents=True, exist_ok=True)
@@ -175,6 +165,7 @@ class Job:
     pid: int | None = None
     log_size: int = 0
     command: list[str] = field(default_factory=list)
+    unsloth_runtime: dict | None = None  # 這次執行用的 Unsloth 來源（image 或 A/B slot）
 
 
 class HFTokenStore:
@@ -327,6 +318,11 @@ class JobManager:
             environment.update({"HF_TOKEN": token, "HUGGING_FACE_HUB_TOKEN": token})
 
         try:
+            runtime = unsloth_version_manager.runtime_info()
+            environment.update(unsloth_runtime_environment(runtime, environment))
+            with self.lock:
+                job.unsloth_runtime = {"slot": runtime["slot"], "components": runtime["components"]}
+                self._persist(job)
             with log_path.open("ab", buffering=0) as log:
                 process = subprocess.Popen(
                     job.command,
@@ -952,7 +948,8 @@ def system_info():
         "versions": {
             name: package_version(name)
             for name in ("unsloth", "torch", "transformers", "trl", "datasets")
-        },
+        }
+        | active_unsloth_versions(),
     }
 
 
@@ -1101,15 +1098,36 @@ def probe_ollama(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
-unsloth_version_manager = UnslothVersionManager(
-    repo_dir=UNSLOTH_DIR,
-    state_file=DATA_DIR / "unsloth_version.json",
-)
+unsloth_version_manager = UnslothVersionManager(DATA_DIR, UNSLOTH_PATCH_DIR)
+
+
+def unsloth_runtime_environment(runtime: dict, base: dict) -> dict[str, str]:
+    """讓訓練程序改用 active slot 的 unsloth / unsloth_zoo；用映像檔內建版本時不動環境。"""
+    if not runtime.get("pythonpath"):
+        return {}
+    existing = base.get("PYTHONPATH")
+    return {
+        "PYTHONPATH": runtime["pythonpath"] + (os.pathsep + existing if existing else ""),
+        # 編譯快取是依 unsloth 版本生成的，每個 slot 各放一份，來回切換不必重編。
+        # 相對路徑（相對於 WORK_DIR）且留在 unsloth_compiled_cache 底下：unsloth 以
+        # 路徑裡有沒有這層目錄判斷 forward 是不是編譯快取版本。
+        "UNSLOTH_COMPILE_LOCATION": os.path.join("unsloth_compiled_cache", f"slot-{runtime['slot']}"),
+    }
+
+
+def active_unsloth_versions() -> dict[str, str]:
+    """下一個訓練任務實際會用的 unsloth 版本；slot 啟用時蓋過映像檔內建的版本號。"""
+    try:
+        components = unsloth_version_manager.runtime_info()["components"]
+    except RuntimeError:
+        return {}
+    slot_version = components.get("unsloth", {}).get("version")
+    return {"unsloth": slot_version} if slot_version else {}
 
 
 class UnslothVersionActionRequest(BaseModel):
     confirmation: str = Field(min_length=1, max_length=20)
-    ref: str | None = Field(default=None, min_length=1, max_length=120)
+    slot: Literal["image", "A", "B"] | None = None
 
 
 def ensure_unsloth_version_idle() -> None:
@@ -1117,25 +1135,20 @@ def ensure_unsloth_version_idle() -> None:
         raise HTTPException(status_code=409, detail="訓練任務執行中，無法切換 Unsloth 版本")
 
 
-def with_package_version(result: dict) -> dict:
-    result["package_version"] = package_version("unsloth")
+def with_image_versions(result: dict) -> dict:
+    # WebUI 程序本身不走 slot，這裡讀到的永遠是映像檔內建的版本。
+    result["image_versions"] = {
+        name: package_version(name) for name in ("unsloth", "unsloth_zoo")
+    }
     return result
 
 
 @app.get("/api/unsloth/version")
 def get_unsloth_version(check_remote: bool = False):
     try:
-        return with_package_version(unsloth_version_manager.status(check_remote=check_remote))
+        return with_image_versions(unsloth_version_manager.status(check_remote=check_remote))
     except RuntimeError as exc:
         raise HTTPException(status_code=502 if check_remote else 409, detail=str(exc)) from exc
-
-
-@app.get("/api/unsloth/version/tags")
-def get_unsloth_tags(limit: int = Query(default=40, ge=1, le=100)):
-    try:
-        return {"tags": unsloth_version_manager.remote_tags(limit=limit)}
-    except RuntimeError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.post("/api/unsloth/version/update")
@@ -1144,20 +1157,20 @@ def update_unsloth_version(request: UnslothVersionActionRequest):
         raise HTTPException(status_code=400, detail="更新確認值不正確")
     ensure_unsloth_version_idle()
     try:
-        return with_package_version(unsloth_version_manager.update())
+        return with_image_versions(unsloth_version_manager.update())
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-@app.post("/api/unsloth/version/checkout")
-def checkout_unsloth_version(request: UnslothVersionActionRequest):
-    if request.confirmation != "CHECKOUT":
+@app.post("/api/unsloth/version/activate")
+def activate_unsloth_version(request: UnslothVersionActionRequest):
+    if request.confirmation != "ACTIVATE":
         raise HTTPException(status_code=400, detail="切換確認值不正確")
-    if not request.ref:
-        raise HTTPException(status_code=400, detail="缺少要切換的版本名稱")
+    if not request.slot:
+        raise HTTPException(status_code=400, detail="缺少要啟用的 slot")
     ensure_unsloth_version_idle()
     try:
-        return with_package_version(unsloth_version_manager.checkout(request.ref))
+        return with_image_versions(unsloth_version_manager.activate(request.slot))
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -1168,6 +1181,6 @@ def rollback_unsloth_version(request: UnslothVersionActionRequest):
         raise HTTPException(status_code=400, detail="退版確認值不正確")
     ensure_unsloth_version_idle()
     try:
-        return with_package_version(unsloth_version_manager.rollback())
+        return with_image_versions(unsloth_version_manager.rollback())
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

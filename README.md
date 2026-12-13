@@ -15,7 +15,7 @@ llm_lora_train/
 ├── docker-compose.yml     # GPU (Docker native CDI), ports, volumes
 ├── .env.example           # Environment variable template (copy to .env)
 ├── DESIGN.md              # WebUI design system (Linear-style dark theme)
-├── unsloth/               # Unsloth source code (vendored, see below)
+├── patches/               # Managed patches applied to Unsloth A/B slots (see below)
 ├── webui/                 # LoRA Forge FastAPI backend + vanilla JS frontend
 ├── tests/                 # pytest suite (mounted read-only in the container)
 ├── webui-data/            # WebUI jobs, logs, private HF token (created at runtime, not in VCS)
@@ -122,7 +122,7 @@ transformers. If the training log stops showing the「Unsloth 快取修補」lin
 after an upgrade, upstream has fixed the bug and this patch can be removed.
 See [work/patches/README.md](work/patches/README.md) for details.
 
-## Base image and unsloth/ source
+## Base image and Unsloth versions
 
 The training stack (unsloth, unsloth_zoo, transformers, trl, torch) is the one
 shipped inside the official `unsloth/unsloth` image, pinned **by digest** in the
@@ -137,14 +137,35 @@ Nightly images since 2026-09 keep the venv at `/opt/unsloth-venv`; the
 Dockerfile symlinks it to `/opt/venv`, so `docker-compose.yml`, this README and
 old job records can keep using `/opt/venv/bin/python`.
 
-`unsloth/` is a plain copy of upstream
-[unslothai/unsloth](https://github.com/unslothai/unsloth) (commit `bb80602`,
-2026-07-14, Apache-2.0, license file inside). It is **no longer installed** into
-the container; it is only mounted at `/opt/unsloth-src` for the WebUI's
-"Unsloth version" page, which is git-based and shows as unavailable for a plain
-copy. To override the image's unsloth with your own checkout again, replace
-`unsloth/` with a real git clone and add
-`pip install --no-deps -e /opt/unsloth-src` back to the `Dockerfile`.
+### Updating unsloth + unsloth_zoo without rebuilding (A/B slots)
+
+The image's own unsloth / unsloth_zoo are the baseline ("映像檔內建"). The
+WebUI's **Unsloth 版本** page can put a newer pair on top of it without touching
+the image:
+
+- **更新至最新版** fetches the latest `main` of
+  [unslothai/unsloth](https://github.com/unslothai/unsloth) and
+  [unslothai/unsloth-zoo](https://github.com/unslothai/unsloth-zoo), always as a
+  pair, and builds them into whichever of slot **A** / **B** is not in use:
+  checkout, apply the managed patches in [patches/](patches/README.md), compile,
+  then `import unsloth` in a fresh process. Only if all of that passes does the
+  slot become active. A failure at any step leaves the active version as it was.
+- Training jobs started afterwards get the active slot through `PYTHONPATH`
+  (and their own compile cache under `work/unsloth_compiled_cache/slot-<A|B>/`).
+  Each job records which slot and commits it ran with.
+- **啟用** switches between 映像檔內建, slot A and slot B at any time, and
+  **退回上一個版本** returns to whatever was active before. Switching is refused
+  while a training job is queued or running.
+- torch, transformers, trl and the rest still come from the image. When a new
+  unsloth needs newer versions of those, the import test rejects the update;
+  that is the point to bump the image digest instead.
+
+Slots, the git caches they are built from and the state file live in
+`webui-data/` (`unsloth_slots/`, `unsloth_sources/`, `unsloth_version.json`).
+The first update clones both repositories (about 750 MB of git history), so it
+needs GitHub access from the container and takes a few minutes; later updates
+only fetch what is new. Jupyter and Unsloth Studio in the `unsloth`
+container always use the image's built-in version.
 
 ## Reasoning distillation (推理補完)
 
@@ -207,6 +228,7 @@ cache for 12 × 16k tokens fit a 48 GB card; a 96 GB card takes `-np 20`.
 
 ## License
 
-This project is licensed under the [Apache License 2.0](LICENSE). The vendored
-`unsloth/` directory is likewise Apache-2.0, with its original license file
-shipped inside the directory.
+This project is licensed under the
+[GNU Affero General Public License v3.0](LICENSE) or later. Unsloth and
+unsloth_zoo are separate upstream projects under their own licenses; this
+repository does not include their source.
