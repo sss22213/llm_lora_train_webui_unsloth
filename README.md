@@ -217,6 +217,24 @@ llama-server -m "$GGUF" --host 0.0.0.0 --port 11434 -a qwen3.8-27b-heretic \
 `/app/llama-server` as its entrypoint. Q6_K weights (≈22 GB) plus a q8_0 KV
 cache for 12 × 16k tokens fit a 48 GB card; a 96 GB card takes `-np 20`.
 
+### Scene → A1111 tags (blind captions)
+
+`work/prepare_blind_captions.py` turns
+[dartags/danbooru-2408-blind-captions](https://huggingface.co/datasets/dartags/danbooru-2408-blind-captions)
+(Japanese one-sentence scene summaries paired with Danbooru tags, MIT, ratings
+g/s/q/e) into a messages-format `train.jsonl` for teaching the model precise
+A1111 prompt tags. Targets use `summary_tags` (only tags the text supports),
+tags are written A1111-style (spaces, escaped parentheses, optional leading
+`nsfw`), posts with underage tags/words are dropped, and `--mix` shuffles in
+another messages dataset (e.g. the roleplay set) so one LoRA learns both.
+Train it with `empty_think: mask`; the tag samples carry no reasoning and must
+not teach the model to skip thinking.
+
+```bash
+python work/prepare_blind_captions.py --shards 3 --max-samples 40000 --r18-ratio 0.5 \
+  --mix /workspace/work/datasets/aratako-rp-think1/train.jsonl
+```
+
 ## Notes
 
 - Model caches live in a docker volume named `hf-cache`; rebuilding containers
