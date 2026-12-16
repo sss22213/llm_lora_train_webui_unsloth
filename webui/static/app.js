@@ -374,16 +374,28 @@ function selectJob(jobId, resetLog = true, startPolling = true) {
   if (startPolling) pollLog();
 }
 
+// 伺服器每次最多回傳 256 KB，所以要一直讀到檔尾；已結束的任務不會再輪詢，只讀一次會少後半段。
+// 回傳 false 表示讀取期間已改選別的任務或重新載入，由新的那次接手。
+async function readLogToEnd(path, element, positionElement, selectedKey, offsetKey) {
+  const jobId = state[selectedKey];
+  for (;;) {
+    const start = state[offsetKey];
+    const result = await api(`${path}/${jobId}/log?offset=${start}`);
+    if (state[selectedKey] !== jobId || state[offsetKey] !== start) return false;
+    const stickToBottom = element.scrollTop + element.clientHeight >= element.scrollHeight - 32;
+    if (result.content) element.append(result.content);
+    state[offsetKey] = result.offset;
+    positionElement.textContent = formatBytes(result.offset);
+    if (stickToBottom) element.scrollTop = element.scrollHeight;
+    if (!result.content || result.offset <= start) return true;
+  }
+}
+
 async function pollLog() {
   clearTimeout(state.logTimer);
   if (!state.selectedJobId) return;
   try {
-    const stickToBottom = $("#console").scrollTop + $("#console").clientHeight >= $("#console").scrollHeight - 32;
-    const result = await api(`/api/jobs/${state.selectedJobId}/log?offset=${state.logOffset}`);
-    if (result.content) $("#console").textContent += result.content;
-    state.logOffset = result.offset;
-    $("#logPosition").textContent = formatBytes(state.logOffset);
-    if (stickToBottom) $("#console").scrollTop = $("#console").scrollHeight;
+    if (!await readLogToEnd("/api/jobs", $("#console"), $("#logPosition"), "selectedJobId", "logOffset")) return;
   } catch (error) { /* selected job may have been refreshed */ }
   const job = state.jobs.find((item) => item.id === state.selectedJobId);
   if (job && ["queued", "running"].includes(job.status)) state.logTimer = setTimeout(async () => { await loadJobs(false); pollLog(); }, 1800);
@@ -986,14 +998,8 @@ function selectThinkJob(jobId, resetLog = true, startPolling = true) {
 async function pollThinkLog() {
   clearTimeout(state.thinkLogTimer);
   if (!state.selectedThinkJobId) return;
-  const consoleElement = $("#thinkConsole");
   try {
-    const stickToBottom = consoleElement.scrollTop + consoleElement.clientHeight >= consoleElement.scrollHeight - 32;
-    const result = await api(`/api/think/jobs/${state.selectedThinkJobId}/log?offset=${state.thinkLogOffset}`);
-    if (result.content) consoleElement.textContent += result.content;
-    state.thinkLogOffset = result.offset;
-    $("#thinkLogPosition").textContent = formatBytes(state.thinkLogOffset);
-    if (stickToBottom) consoleElement.scrollTop = consoleElement.scrollHeight;
+    if (!await readLogToEnd("/api/think/jobs", $("#thinkConsole"), $("#thinkLogPosition"), "selectedThinkJobId", "thinkLogOffset")) return;
   } catch (error) { /* job list may have been refreshed */ }
   const job = state.thinkJobs.find((item) => item.id === state.selectedThinkJobId);
   if (job && ["queued", "running"].includes(job.status)) {

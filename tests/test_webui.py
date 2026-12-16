@@ -196,3 +196,18 @@ def test_job_fails_instead_of_training_on_another_version(tmp_path, monkeypatch,
     assert job.status == "failed"
     assert "slot A 已遺失" in job.error
     assert local_manager.log(job.id, 0)[0] == ""
+
+
+def test_log_chunks_rebuild_the_whole_file_without_broken_characters(tmp_path):
+    path = tmp_path / "run.log"
+    text = "x" + " 86%|████████▌ | 進度\n" * 20_000  # 開頭的 x 讓 256 KB 邊界落在字元中間
+    path.write_text(text, encoding="utf-8")
+    parts, offset = [], 0
+    while True:
+        content, offset = webui_main.read_log_chunk(path, offset)
+        if not content:
+            break
+        parts.append(content)
+    assert len(parts) > 2
+    assert "".join(parts) == text
+    assert offset == path.stat().st_size

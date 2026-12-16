@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import ipaddress
 import json
 import os
@@ -205,6 +206,17 @@ def adapter_complete(output_directory: Path) -> bool:
 
 
 hf_token_store = HFTokenStore(HF_TOKEN_FILE)
+
+
+def read_log_chunk(path: Path, offset: int) -> tuple[str, int]:
+    """從 offset 讀最多 256 KB；尾端若切在多位元組字元中間，留到下次再讀，才不會變成亂碼。"""
+    offset = min(max(offset, 0), path.stat().st_size)
+    with path.open("rb") as handle:
+        handle.seek(offset)
+        chunk = handle.read(256 * 1024)
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    content = decoder.decode(chunk)
+    return content, offset + len(chunk) - len(decoder.getstate()[0])
 
 
 class JobManager:
@@ -417,12 +429,7 @@ class JobManager:
         path = self._job_dir(job_id) / "run.log"
         if not path.exists():
             return "", 0
-        size = path.stat().st_size
-        offset = min(max(offset, 0), size)
-        with path.open("rb") as handle:
-            handle.seek(offset)
-            chunk = handle.read(256 * 1024)
-        return chunk.decode("utf-8", errors="replace"), offset + len(chunk)
+        return read_log_chunk(path, offset)
 
 
 manager = JobManager()
@@ -782,12 +789,7 @@ class ThinkJobManager:
         path = self._job_dir(job_id) / "run.log"
         if not path.exists():
             return "", 0
-        size = path.stat().st_size
-        offset = min(max(offset, 0), size)
-        with path.open("rb") as handle:
-            handle.seek(offset)
-            chunk = handle.read(256 * 1024)
-        return chunk.decode("utf-8", errors="replace"), offset + len(chunk)
+        return read_log_chunk(path, offset)
 
     def serialize(self, job: ThinkJob) -> dict:
         data = asdict(job)
