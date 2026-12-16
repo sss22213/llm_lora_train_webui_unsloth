@@ -2,8 +2,8 @@
 
 A LoRA/QLoRA fine-tuning environment built on the official
 [Unsloth](https://github.com/unslothai/unsloth) Docker image, targeting the
-RTX 5090 (Blackwell, sm_120). Target models: Gemma 4 12B, Qwen3.5, and the
-Qwen3.6 family. Ships with the **LoRA Forge WebUI** for creating, cancelling,
+RTX 5090 (Blackwell, sm_120). Target models: Gemma 4 12B, the Qwen3.5 / 3.6 /
+3.8 family, and Qwen4 35B-A3B (MoE). Ships with the **LoRA Forge WebUI** for creating, cancelling,
 resuming, and monitoring training jobs from the browser, including one-click
 reuse of past training configurations.
 
@@ -21,6 +21,8 @@ llm_lora_train/
 ├── webui-data/            # WebUI jobs, logs, private HF token (created at runtime, not in VCS)
 └── work/                  # Mounted at /workspace/work
     ├── webui_runner.py    # Generic Unsloth training runner used by the WebUI
+    ├── rationalize_think.py       # Reasoning distillation (推理補完, see below)
+    ├── prepare_blind_captions.py  # Scene → A1111 tag dataset (unfinished, see below)
     ├── patches/           # Unsloth compiled-cache auto-repair (see below)
     └── check_env.py       # Environment health-check script
 ```
@@ -89,6 +91,36 @@ Tests:
 docker compose run --rm --no-deps --entrypoint /opt/venv/bin/pytest webui -q /workspace/tests
 node --check webui/static/app.js
 ```
+
+## Training Qwen4 35B-A3B (MoE)
+
+1. Put the safetensors weights under `work/models/<name>/` (a GGUF cannot be
+   trained) and free the GPU, e.g. unload any Ollama model.
+2. Pick the dataset. For a 推理補完 dataset, press "用它建立訓練".
+3. Apply the **Qwen4 MoE** preset. It keeps the dataset path and format, but sets
+   max samples to 0 (all) and masks empty `<think>` blocks. Change the model path
+   if yours differs; the default lives in `webui/static/app.js`.
+
+The preset trains attention only: `q_proj,k_proj,v_proj,o_proj` for the full
+attention layers and `in_proj_qkv,in_proj_z,out_proj` for the linear attention
+layers (30 of 40). Leave out `gate_proj,up_proj,down_proj`: Unsloth would add a
+separate LoRA for each of the 256 experts per layer, about 930M parameters at r16
+versus 14M for attention only, which does not fit next to the model in 32 GB.
+
+With 4-bit loading, Unsloth quantizes only the routed experts and keeps attention
+in 16 bit. On an RTX 5090, samples of about 2k tokens run at roughly 3.7 s per
+step (batch 1 × 8), using about 29 GB. The first step takes about two minutes to
+compile.
+
+Things to know:
+
+- **移除過長 trace only applies to the FABLE format.** In other formats, samples
+  longer than the context are cut at the end, which is where a distilled answer
+  sits. Choose a context that fits the longest sample.
+- **Reasoning effort is not passed to the chat template**, so Qwen4 training text
+  always says `high`, even if the reasoning was generated at `low` or `xhigh`.
+- When the model ships a `tokenizer-compat/` directory, the runner uses it for the
+  tokenizer and chat template.
 
 ## GPU access: Docker native CDI
 
@@ -239,13 +271,19 @@ cache for 12 × 16k tokens fit a 48 GB card; a 96 GB card takes `-np 20`.
 g/s/q/e) into a messages-format `train.jsonl` for teaching the model precise
 A1111 prompt tags. Targets use `summary_tags` (only tags the text supports),
 tags are written A1111-style (spaces, escaped parentheses, optional leading
-`nsfw`), posts with underage tags/words are dropped, and `--mix` shuffles in
-another messages dataset (e.g. the roleplay set) so one LoRA learns both.
+`nsfw`), and `--mix` shuffles in another messages dataset (e.g. the roleplay set)
+so one LoRA learns both.
 Train it with `empty_think: mask`; the tag samples carry no reasoning and must
 not teach the model to skip thinking.
 
+> **Unfinished**: the filter that drops posts with underage tags/words is not
+> implemented yet, and `--ratings`, `--min-chars`, `--min-tags`, `--max-tags` and
+> `--block-tags` are parsed but ignored. Two tests in
+> `tests/test_prepare_blind_captions.py` fail for this reason. Do not build
+> datasets that include q/e ratings with it until the filter is in place.
+
 ```bash
-python work/prepare_blind_captions.py --shards 3 --max-samples 40000 --r18-ratio 0.5 \
+python work/prepare_blind_captions.py --shards 3 --max-samples 40000 --r18-ratio 0 \
   --mix /workspace/work/datasets/aratako-rp-think1/train.jsonl
 ```
 
