@@ -180,6 +180,12 @@ learns to reason in-domain instead of learning to stop.
 - Generation is resumable: submitting the same output name again skips finished
   samples. Output lives in `work/datasets/<name>/` (`generated.jsonl`,
   `train.jsonl`, `meta.json`, `build_stats.json`).
+- **思考強度** (`--think-level`) picks the reasoning effort: `default` only turns
+  thinking on and lets the chat template decide (Qwen4 uses `high`), while
+  `low` / `high` / `xhigh` request a level explicitly. The levels follow Qwen4;
+  leave Qwen3.x on `default`. Ollama's `/api/chat` names the top level `max`, so
+  `xhigh` is sent to it as `max`. Use a new output name when you change the
+  level, because finished samples are skipped, not regenerated.
 - Generation through a *local* Ollama holds the GPU, so it is mutually
   exclusive with training jobs; a remote server (RunPod etc.) is not.
   Building `train.jsonl` can run while generation is still going.

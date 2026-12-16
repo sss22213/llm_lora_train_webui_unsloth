@@ -175,7 +175,7 @@ def test_client_errors_are_recorded_without_outage_wait(tmp_path, monkeypatch):
     monkeypatch.setattr(script, "wait_for_server", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not wait")))
     args = types.SimpleNamespace(
         out=str(tmp_path), dataset="x", split="train", seed=1, samples=1, turn="last", mode="free", model="m",
-        num_ctx=16384, num_predict=5120, ollama="http://pod:8000", api="openai", api_key="", timeout=30, max_outages=3,
+        num_ctx=16384, num_predict=5120, ollama="http://pod:8000", api="openai", api_key="", timeout=30, max_outages=3, think_level="default",
         outage_wait=10, retry_on_length=2, parallel=1, report_every=1, min_think_chars=200, max_think_chars=6000,
         min_content_chars=10, max_removed_ratio=0.3, min_similarity=0.6,
     )
@@ -214,3 +214,60 @@ def test_api_key_is_sent_as_bearer(monkeypatch):
     assert script.server_alive("http://pod:8000", api="openai", api_key="secret")
     assert seen == {"http://pod:8000/v1/chat/completions": "Bearer secret", "http://pod:8000/v1/models": "Bearer secret"}
     assert "Authorization" not in script.request_headers(None)
+
+
+def test_think_level_reaches_both_backends():
+    for level in ("low", "high", "xhigh"):
+        payload = script.build_request(_messages(), 1, "free", "m", 16384, 5120, level)
+        assert payload["think"] == level
+        kwargs = script.to_openai_payload(payload)["chat_template_kwargs"]
+        assert kwargs == {"enable_thinking": True, "reasoning_effort": level}
+    # 預設不帶強度：沒有分級的模型（Qwen3.x）照舊
+    payload = script.build_request(_messages(), 1, "free", "m", 16384, 5120)
+    assert payload["think"] is True
+    assert script.to_openai_payload(payload)["chat_template_kwargs"] == {"enable_thinking": True}
+
+
+def test_ollama_gets_max_for_xhigh(monkeypatch):
+    sent = []
+
+    def fake_urlopen(request, timeout):
+        sent.append(json.loads(request.data)["think"])
+        raise OSError("stop")
+
+    monkeypatch.setattr(script.urllib.request, "urlopen", fake_urlopen)
+    for level in script.THINK_LEVELS:
+        payload = script.build_request(_messages(), 1, "free", "m", 16384, 5120, level)
+        try:
+            script.call_ollama("http://pod:11434", payload, 30)
+        except OSError:
+            pass
+    assert sent == [True, "low", "high", "max"]
+
+
+def test_generate_records_level_and_warns_about_mixing(tmp_path, monkeypatch, capsys):
+    import types
+
+    rows = [{"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]}] * 2
+    monkeypatch.setattr(script, "load_rows", lambda dataset, split: rows)
+    sent = []
+
+    def answer(base_url, payload, timeout, api="ollama", api_key=None):
+        sent.append(payload["think"])
+        return {"message": {"thinking": "考" * 300, "content": "返事" * 10}, "done_reason": "stop"}
+
+    monkeypatch.setattr(script, "call_ollama", answer)
+    args = types.SimpleNamespace(
+        out=str(tmp_path), dataset="x", split="train", seed=1, samples=1, turn="last", mode="free", model="m",
+        num_ctx=16384, num_predict=5120, ollama="http://pod:8000", api="ollama", api_key="", timeout=30, max_outages=3,
+        outage_wait=10, retry_on_length=2, parallel=1, report_every=1, min_think_chars=200, max_think_chars=6000,
+        min_content_chars=10, max_removed_ratio=0.3, min_similarity=0.6, think_level="default",
+    )
+    script.generate(args)
+    assert "其他思考強度" not in capsys.readouterr().out
+    args.samples, args.think_level = 2, "xhigh"
+    script.generate(args)
+    assert "default 1 筆" in capsys.readouterr().out
+    assert sent == [True, "xhigh"]
+    records = [json.loads(line) for line in (tmp_path / "generated.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [record["think_level"] for record in records] == ["default", "xhigh"]

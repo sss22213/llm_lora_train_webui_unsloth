@@ -870,7 +870,8 @@ function applyThinkJobConfig(jobId) {
   const job = state.thinkJobs.find((item) => item.id === jobId);
   if (!job?.request) { toast("找不到該任務的設定", true); return; }
   if (job.kind === "generate") {
-    Object.entries(job.request).forEach(([key, value]) => setThinkFormValue(key, value));
+    // 加上思考強度之前的任務沒有這個欄位，等於預設
+    Object.entries({ think_level: "default", ...job.request }).forEach(([key, value]) => setThinkFormValue(key, value));
   } else {
     setThinkFormValue("output_name", job.request.output_name);
     setThinkFormValue("min_think_chars", job.request.min_think_chars);
@@ -995,6 +996,7 @@ function renderThinkDatasets() {
       <dl>
         <div><dt>來源</dt><dd title="${escapeHtml(source)}">${escapeHtml(source.split("/").pop() || "—")}</dd></div>
         <div><dt>模式</dt><dd>${escapeHtml(item.meta?.mode || "—")} · ${escapeHtml(item.meta?.turn || "—")}</dd></div>
+        <div><dt>思考強度</dt><dd>${escapeHtml(!item.meta?.think_level || item.meta.think_level === "default" ? "預設" : item.meta.think_level)}</dd></div>
         <div><dt>已生成</dt><dd>${Number(item.generated_rows || 0).toLocaleString("zh-TW")} 筆</dd></div>
         <div><dt>train.jsonl</dt><dd>${built ? `${item.train_rows.toLocaleString("zh-TW")} 筆，含推理 ${withThink}` : "尚未組出"}</dd></div>
         <div><dt>更新</dt><dd>${formatDate(item.train_at || item.generated_at)}</dd></div>

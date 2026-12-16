@@ -88,7 +88,13 @@ def pick_turn(messages, mode: str, rng: random.Random) -> int | None:
     return candidates[-1] if mode == "last" else rng.choice(candidates)
 
 
-def build_request(messages, turn: int, mode: str, model: str, num_ctx: int, num_predict: int) -> dict:
+# default 只開思考、不指定強度（由模板決定，Qwen4 是 high）。其餘是 Qwen4 模板收的值；
+# 其他模型的分級和對應方式不同，Qwen3.x 請留在 default。不提供 off：沒有推理就沒東西可補。
+THINK_LEVELS = ("default", "low", "high", "xhigh")
+
+
+def build_request(messages, turn: int, mode: str, model: str, num_ctx: int, num_predict: int,
+                  think_level: str = "default") -> dict:
     history = [dict(role=m["role"], content=m["content"]) for m in messages[:turn]]
     if mode == "rationalize":
         instruction = RATIONALIZE_INSTRUCTION.format(reply=messages[turn]["content"].strip())
@@ -99,7 +105,7 @@ def build_request(messages, turn: int, mode: str, model: str, num_ctx: int, num_
     return {
         "model": model,
         "messages": history,
-        "think": True,
+        "think": True if think_level == "default" else think_level,
         "stream": False,
         "keep_alive": "30m",
         "options": {
@@ -112,6 +118,13 @@ def build_request(messages, turn: int, mode: str, model: str, num_ctx: int, num_
 API_CHOICES = ("ollama", "openai")
 
 
+def to_ollama_payload(payload: dict) -> dict:
+    """Ollama /api/chat 的最高級叫 max：沒宣告 RENDERER 的模型送 xhigh 會回 400，
+    送 max 則由 Qwen4 renderer 轉成模板的 xhigh。"""
+    think = payload.get("think", True)
+    return {**payload, "stream": True, "think": "max" if think == "xhigh" else think}
+
+
 def to_openai_payload(payload: dict) -> dict:
     """把 Ollama /api/chat 的請求轉成 OpenAI 相容的 /v1/chat/completions（llama-server、vLLM）。
 
@@ -120,6 +133,10 @@ def to_openai_payload(payload: dict) -> dict:
     num_ctx 在 llama-server 是啟動參數（-c），這裡不送。
     """
     options = payload.get("options") or {}
+    think = payload.get("think", True)
+    template_kwargs = {"enable_thinking": bool(think)}
+    if isinstance(think, str):
+        template_kwargs["reasoning_effort"] = think
     return {
         "model": payload["model"],
         "messages": payload["messages"],
@@ -129,7 +146,7 @@ def to_openai_payload(payload: dict) -> dict:
         "temperature": options.get("temperature"),
         "top_p": options.get("top_p"),
         "top_k": options.get("top_k"),
-        "chat_template_kwargs": {"enable_thinking": bool(payload.get("think", True))},
+        "chat_template_kwargs": template_kwargs,
     }
 
 
@@ -292,7 +309,7 @@ def call_ollama(base_url: str, payload: dict, timeout: int, api: str = "ollama",
         with urllib.request.urlopen(request, timeout=timeout) as response:
             merged = merge_sse_stream(response)
     else:
-        data = json.dumps({**payload, "stream": True}).encode("utf-8")
+        data = json.dumps(to_ollama_payload(payload)).encode("utf-8")
         request = urllib.request.Request(
             f"{base_url.rstrip('/')}/api/chat", data=data, headers=request_headers(api_key), method="POST",
         )
@@ -360,6 +377,23 @@ def accepted(record: dict, args) -> bool:
     return (record.get("content_chars") or 0) >= args.min_content_chars
 
 
+def other_think_levels(path: Path, level: str) -> dict[str, int]:
+    """輸出檔裡用別的思考強度產生的筆數；加上這個選項之前的紀錄沒有欄位，等於 default。"""
+    counts: dict[str, int] = {}
+    if not path.exists():
+        return counts
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            found = record.get("think_level", "default")
+            if not record.get("error") and found != level:
+                counts[found] = counts.get(found, 0) + 1
+    return counts
+
+
 def generate(args) -> None:
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -374,9 +408,18 @@ def generate(args) -> None:
     todo = [i for i in selected if i not in done]
     print(
         f"資料集 {len(rows):,} 筆，抽樣 {len(selected):,}，已完成 {len(selected) - len(todo):,}，"
-        f"待生成 {len(todo):,}（模式 {args.mode}，回合 {args.turn}，並行 {args.parallel}，後端 {args.api}）",
+        f"待生成 {len(todo):,}（模式 {args.mode}，回合 {args.turn}，並行 {args.parallel}，後端 {args.api}，"
+        f"思考強度 {args.think_level}）",
         flush=True,
     )
+    mixed = other_think_levels(generated_path, args.think_level)
+    if mixed:
+        print(
+            "注意：這個輸出名稱已有用其他思考強度產生的資料（"
+            + "、".join(f"{level} {count:,} 筆" for level, count in sorted(mixed.items()))
+            + "），它們不會重做，會和這次的混在一起；要分開請換輸出名稱。",
+            flush=True,
+        )
     if not todo:
         return
 
@@ -390,7 +433,8 @@ def generate(args) -> None:
         turn = pick_turn(messages, args.turn, random.Random(f"{args.seed}-{idx}"))
         if turn is None:
             return {"idx": idx, "turn": None, "mode": args.mode, "error": "沒有 user→assistant 的回合"}
-        payload = build_request(messages, turn, args.mode, args.model, args.num_ctx, args.num_predict)
+        payload = build_request(messages, turn, args.mode, args.model, args.num_ctx, args.num_predict,
+                                args.think_level)
         response = None
         outages = 0
         while response is None:
@@ -436,6 +480,7 @@ def generate(args) -> None:
         message = response.get("message", {})
         return {
             "idx": idx, "turn": turn, "mode": args.mode, "model": args.model, "attempts": attempts,
+            "think_level": args.think_level,
             "reply": messages[turn]["content"],
             "content": (message.get("content") or "").strip(),
             **evaluate(args.mode, message.get("thinking", ""), message.get("content", ""), messages[turn]["content"]),
@@ -540,6 +585,8 @@ def main(argv=None) -> None:
 
     gen = sub.add_parser("generate", help="用 Ollama 或 OpenAI 相容伺服器產生推理（可續跑）")
     gen.add_argument("--mode", choices=("free", "rationalize"), default="free")
+    gen.add_argument("--think-level", choices=THINK_LEVELS, default="default",
+                     help="思考強度；default 不指定，由模型的模板決定。low/high/xhigh 需要模型支援（Qwen4）")
     gen.add_argument("--api", choices=API_CHOICES, default="ollama",
                      help="ollama：/api/chat；openai：/v1/chat/completions（llama-server -np、vLLM 才能真的多路並行）")
     gen.add_argument("--model", default=DEFAULT_MODEL, help="Ollama 的模型名稱；llama-server 只載一個模型，填任意名稱")

@@ -244,3 +244,12 @@ def test_api_key_goes_through_env_not_argv(tmp_path, monkeypatch):
     assert seen["auth"] == "Bearer secret"
     probe = client.get("/api/think/ollama", params={"url": "http://pod:8000", "api": "openai", "api_key": "secret"})
     assert probe.status_code == 200 and probe.json()["models"] == [{"name": "m", "size": None}]
+
+
+def test_generate_command_passes_think_level(tmp_path):
+    command = think_generate_command(ThinkGenerateRequest(), tmp_path)
+    assert command[command.index("--think-level") + 1] == "default"
+    command = think_generate_command(ThinkGenerateRequest(think_level="xhigh"), tmp_path)
+    assert command[command.index("--think-level") + 1] == "xhigh"
+    response = client.post("/api/think/generate", json={"output_name": "demo", "think_level": "off"})
+    assert response.status_code == 422

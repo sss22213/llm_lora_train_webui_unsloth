@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Unsloth LoRA and QLoRA training workspace">
   <title>LoRA Forge</title>
-  <link rel="stylesheet" href="/static/styles.css?v=7">
+  <link rel="stylesheet" href="/static/styles.css?v=8">
 </head>
 <body>
   <header class="topbar">
@@ -232,6 +232,7 @@
             <label class="field"><span>輸出名稱</span><input name="output_name" required value="aratako-rp-think" pattern="[a-zA-Z0-9._-]+"><small>寫到 work/datasets/&lt;名稱&gt;/</small></label>
             <label class="field"><span>模式</span><select name="mode"><option value="free">free：底模自己思考、自己回覆（建議）</option><option value="rationalize">rationalize：給定台詞請底模合理化（實驗）</option></select></label>
             <label class="field"><span>補哪一回合</span><select name="turn"><option value="last">最後一回合</option><option value="random">隨機一回合（free 模式會截掉後續對話）</option></select></label>
+            <label class="field span-2"><span>思考強度</span><select name="think_level"><option value="default">預設：只開思考，不指定強度（Qwen4 等於 high）</option><option value="low">low：想得最短、最快</option><option value="high">high</option><option value="xhigh">xhigh：想得最久、最慢</option></select><small>low / high / xhigh 依 Qwen4 的分級，Qwen3.x 請用預設。走 Ollama 時 xhigh 會以 max 送出。換強度時請一併換輸出名稱，否則已完成的樣本不會重做，會混在一起</small></label>
             <label class="field span-2"><span>推理伺服器</span><select name="api"><option value="ollama">Ollama（/api/chat）</option><option value="openai">llama-server / vLLM（OpenAI 相容 /v1）</option></select><small>Ollama 對 Qwen3.5/3.6/3.8（qwen35 架構）強制並行 1；要多路並行請在伺服器端跑 llama-server -np N，這裡選 llama-server</small></label>
             <label class="field span-2"><span>伺服器 URL</span><div class="inline-row"><input name="ollama_url" required value="http://host.docker.internal:11434"><button type="button" class="secondary" id="ollamaCheckButton">測試連線</button></div><small id="ollamaStatus">按「測試連線」讀取可用模型清單。</small></label>
             <label class="field span-2"><span>模型名稱（底模）</span><input name="ollama_model" required value="qwen3.8-27b-heretic-6fcab5-kl:latest" list="ollamaModels"><datalist id="ollamaModels"></datalist><small>要和之後訓練用的底模一致，推理風格才會是底模自己的；llama-server 只載一個模型，填它回報的名稱即可</small></label>
@@ -309,7 +310,7 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=7" defer></script>
+  <script src="/static/app.js?v=8" defer></script>
 </body>
 </html>
 

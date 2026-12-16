@@ -475,6 +475,7 @@ class ThinkGenerateRequest(BaseModel):
         default="aratako-rp-think", min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9._-]+$"
     )
     mode: Literal["free", "rationalize"] = "free"
+    think_level: Literal["default", "low", "high", "xhigh"] = "default"
     # ollama：/api/chat。openai：/v1/chat/completions（llama-server、vLLM）；
     # Ollama 對 qwen35 架構強制單路，要多路並行得在伺服器端跑 llama-server -np N 並選 openai。
     api: Literal["ollama", "openai"] = "ollama"
@@ -539,7 +540,7 @@ def think_generate_command(request: ThinkGenerateRequest, out_dir: Path) -> list
         "--max-think-chars", str(request.max_think_chars),
         "--min-content-chars", str(request.min_content_chars),
         "generate",
-        "--mode", request.mode, "--api", request.api,
+        "--mode", request.mode, "--think-level", request.think_level, "--api", request.api,
         "--model", request.ollama_model, "--ollama", request.ollama_url,
         "--samples", str(request.samples), "--turn", request.turn, "--seed", str(request.seed),
         "--parallel", str(request.parallel), "--num-ctx", str(request.num_ctx),
@@ -1021,7 +1022,8 @@ def create_think_generate(request: ThinkGenerateRequest):
         meta = read_json(out_dir / "meta.json")
         meta.update(
             dataset=request.dataset, split=request.split, mode=request.mode, api=request.api,
-            ollama_model=request.ollama_model, turn=request.turn, updated_at=utc_now(),
+            ollama_model=request.ollama_model, turn=request.turn, think_level=request.think_level,
+            updated_at=utc_now(),
         )
         (out_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         job = think_manager.create(
