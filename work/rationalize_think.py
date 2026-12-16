@@ -118,13 +118,6 @@ def build_request(messages, turn: int, mode: str, model: str, num_ctx: int, num_
 API_CHOICES = ("ollama", "openai")
 
 
-def to_ollama_payload(payload: dict) -> dict:
-    """Ollama /api/chat 的最高級叫 max：沒宣告 RENDERER 的模型送 xhigh 會回 400，
-    送 max 則由 Qwen4 renderer 轉成模板的 xhigh。"""
-    think = payload.get("think", True)
-    return {**payload, "stream": True, "think": "max" if think == "xhigh" else think}
-
-
 def to_openai_payload(payload: dict) -> dict:
     """把 Ollama /api/chat 的請求轉成 OpenAI 相容的 /v1/chat/completions（llama-server、vLLM）。
 
@@ -280,6 +273,37 @@ def wait_for_server(base_url: str, max_wait: int, poll: int = 30, api: str = "ol
     return server_alive(base_url, api=api, api_key=api_key)
 
 
+def error_detail(exc: urllib.error.HTTPError) -> str:
+    """伺服器回的錯誤內文；模板錯誤之類的原因只寫在這裡，狀態碼看不出來。"""
+    try:
+        return " ".join(exc.read(600).decode("utf-8", errors="replace").split())
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def ollama_xhigh_problem(base_url: str, model: str, api_key: str | None = None, timeout: int = 30) -> str | None:
+    """Ollama 只讓宣告了 RENDERER 的模型用 xhigh。沒宣告的走 GGUF 內建模板：
+    xhigh 被 Ollama 擋下（400），它的最高級 max 又不被 Qwen4 模板接受（500），每一筆都會失敗。
+    不支援時回傳說明；查不到模型資訊就回 None，交給後面的重試流程處理。"""
+    request = urllib.request.Request(
+        f"{base_url.rstrip('/')}/api/show", data=json.dumps({"model": model}).encode("utf-8"),
+        headers=request_headers(api_key), method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            info = json.loads(response.read())
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None
+    if "xhigh" in ((info.get("thinking") or {}).get("values") or []):
+        return None
+    return (
+        f"Ollama 的模型 {model} 不支援思考強度 xhigh，沒有開始生成。\n"
+        "如果它是 Qwen4，用下面的 Modelfile 建一個新名稱（共用原本的權重檔），再改用新名稱：\n"
+        f"  FROM {model}\n  RENDERER qwen4\n  PARSER qwen4\n"
+        "或改用 llama-server 後端，或把思考強度改成 預設 / low / high。"
+    )
+
+
 def load_done_indices(path: Path) -> set[int]:
     """已完成的樣本 idx；連線錯誤的紀錄不算完成，續跑時會重做。"""
     done: set[int] = set()
@@ -309,7 +333,7 @@ def call_ollama(base_url: str, payload: dict, timeout: int, api: str = "ollama",
         with urllib.request.urlopen(request, timeout=timeout) as response:
             merged = merge_sse_stream(response)
     else:
-        data = json.dumps(to_ollama_payload(payload)).encode("utf-8")
+        data = json.dumps({**payload, "stream": True}).encode("utf-8")
         request = urllib.request.Request(
             f"{base_url.rstrip('/')}/api/chat", data=data, headers=request_headers(api_key), method="POST",
         )
@@ -422,6 +446,10 @@ def generate(args) -> None:
         )
     if not todo:
         return
+    if args.api == "ollama" and args.think_level == "xhigh":
+        problem = ollama_xhigh_problem(args.ollama, args.model, args.api_key)
+        if problem:
+            raise SystemExit(problem)
 
     lock = threading.Lock()
     stats = {"ok": 0, "rejected": 0, "error": 0, "think_chars": 0, "content_chars": 0,
@@ -447,12 +475,10 @@ def generate(args) -> None:
                     if 400 <= exc.code < 500 and exc.code not in (408, 425, 429):
                         # 請求本身被拒（例如 vLLM 的 400：prompt 加 max_tokens 超過 max-model-len），
                         # 重送也不會過，直接記成這一筆的錯誤，不當成伺服器失聯。
-                        try:
-                            detail = exc.read(300).decode("utf-8", errors="replace")
-                        except (OSError, ValueError):
-                            detail = ""
-                        return {"idx": idx, "turn": turn, "mode": args.mode, "error": f"HTTP {exc.code}: {detail or exc.reason}"}
-                    last_error = f"HTTPError: {exc}"
+                        return {"idx": idx, "turn": turn, "mode": args.mode,
+                                "error": f"HTTP {exc.code}: {error_detail(exc) or exc.reason}"}
+                    detail = error_detail(exc)
+                    last_error = f"HTTPError: {exc}" + (f"；{detail}" if detail else "")
                     time.sleep(5 * (attempt + 1))
                 except (urllib.error.URLError, TimeoutError, OSError) as exc:
                     last_error = f"{type(exc).__name__}: {exc}"

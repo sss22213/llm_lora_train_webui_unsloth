@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Unsloth LoRA and QLoRA training workspace">
   <title>LoRA Forge</title>
-  <link rel="stylesheet" href="/static/styles.css?v=8">
+  <link rel="stylesheet" href="/static/styles.css?v=10">
 </head>
 <body>
   <header class="topbar">
@@ -76,6 +76,7 @@
             <button class="preset-card" data-preset="qwen-finetome"><span class="preset-tag">CHAT SFT</span><strong>Qwen 3.5 + FineTome</strong><small>一般對話 QLoRA 冒煙測試</small><span>套用設定 →</span></button>
             <button class="preset-card" data-preset="qwen-fable"><span class="preset-tag">CODING AGENT</span><strong>Qwen 3.5 + FABLE</strong><small>工具呼叫與 coding trace，僅訓練最後目標</small><span>套用設定 →</span></button>
             <button class="preset-card" data-preset="gemma-finetome"><span class="preset-tag">MULTIMODAL BASE</span><strong>Gemma 4 + FineTome</strong><small>只微調語言層，不修改 vision tower</small><span>套用設定 →</span></button>
+            <button class="preset-card" data-preset="qwen4-moe"><span class="preset-tag">MOE</span><strong>Qwen4 35B-A3B</strong><small>正式訓練：全部樣本 1 epoch，只訓練 attention；請先帶入資料集</small><span>套用設定 →</span></button>
           </div>
         </section>
       </section>
@@ -94,6 +95,7 @@
           <button type="button" data-preset="qwen-finetome">Qwen Chat</button>
           <button type="button" data-preset="qwen-fable">Qwen FABLE</button>
           <button type="button" data-preset="gemma-finetome">Gemma 4</button>
+          <button type="button" data-preset="qwen4-moe">Qwen4 MoE</button>
         </div>
 
         <div class="history-loader" id="historyLoader" hidden>
@@ -138,7 +140,7 @@
                   <label class="field"><span>Alpha</span><input type="number" name="lora_alpha" min="1" max="1024" value="16"></label>
                   <label class="field"><span>Dropout</span><input type="number" name="lora_dropout" min="0" max="0.5" step="0.01" value="0"></label>
                   <label class="field"><span>Context</span><select name="max_seq_length"><option value="2048">2,048</option><option value="4096" selected>4,096</option><option value="8192">8,192</option><option value="16384">16,384</option><option value="32768">32,768</option></select></label>
-                  <label class="field span-4"><span>Target modules</span><input name="target_modules" value="q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj"><small>多模態 FastModel 會改用語言層/attention/MLP 開關。</small></label>
+                  <label class="field span-4"><span>Target modules</span><input name="target_modules" value="q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj"><small>多模態 FastModel 會改用語言層/attention/MLP 開關。Qwen4 MoE 請套用 Qwen4 preset：加上 gate/up/down_proj 會連專家層一起訓練，32GB VRAM 放不下。</small></label>
                   <label class="toggle-field span-2"><input type="checkbox" name="assistant_only_loss" checked><span class="toggle"></span><span><strong>只訓練 assistant</strong><small>FABLE prompt/completion 一律只計最後 completion</small></span></label>
                   <label class="toggle-field span-2"><input type="checkbox" name="packing"><span class="toggle"></span><span><strong>短樣本 packing</strong><small>長 agent trace 通常不建議啟用</small></span></label>
                   <label class="field span-2"><span>空 think 區塊</span><select name="empty_think"><option value="train">照常訓練（空 think 也算 loss）</option><option value="mask">遮罩不計 loss（建議：留在上下文、不教跳過思考）</option><option value="strip">移除（內容直接接在 assistant 後）</option></select><small>資料沒有推理內容時，Qwen 系 template 會補上空 &lt;think&gt;；只影響 chat 類格式，真正的推理不受影響。</small></label>
@@ -232,7 +234,7 @@
             <label class="field"><span>輸出名稱</span><input name="output_name" required value="aratako-rp-think" pattern="[a-zA-Z0-9._-]+"><small>寫到 work/datasets/&lt;名稱&gt;/</small></label>
             <label class="field"><span>模式</span><select name="mode"><option value="free">free：底模自己思考、自己回覆（建議）</option><option value="rationalize">rationalize：給定台詞請底模合理化（實驗）</option></select></label>
             <label class="field"><span>補哪一回合</span><select name="turn"><option value="last">最後一回合</option><option value="random">隨機一回合（free 模式會截掉後續對話）</option></select></label>
-            <label class="field span-2"><span>思考強度</span><select name="think_level"><option value="default">預設：只開思考，不指定強度（Qwen4 等於 high）</option><option value="low">low：想得最短、最快</option><option value="high">high</option><option value="xhigh">xhigh：想得最久、最慢</option></select><small>low / high / xhigh 依 Qwen4 的分級，Qwen3.x 請用預設。走 Ollama 時 xhigh 會以 max 送出。換強度時請一併換輸出名稱，否則已完成的樣本不會重做，會混在一起</small></label>
+            <label class="field span-2"><span>思考強度</span><select name="think_level"><option value="default">預設：只開思考，不指定強度（Qwen4 等於 high）</option><option value="low">low：想得最短、最快</option><option value="high">high</option><option value="xhigh">xhigh：想得最久、最慢</option></select><small>low / high / xhigh 依 Qwen4 的分級，Qwen3.x 請用預設。走 Ollama 時，xhigh 只有宣告了 RENDERER qwen4 的模型能用。換強度時請一併換輸出名稱，否則已完成的樣本不會重做，會混在一起</small></label>
             <label class="field span-2"><span>推理伺服器</span><select name="api"><option value="ollama">Ollama（/api/chat）</option><option value="openai">llama-server / vLLM（OpenAI 相容 /v1）</option></select><small>Ollama 對 Qwen3.5/3.6/3.8（qwen35 架構）強制並行 1；要多路並行請在伺服器端跑 llama-server -np N，這裡選 llama-server</small></label>
             <label class="field span-2"><span>伺服器 URL</span><div class="inline-row"><input name="ollama_url" required value="http://host.docker.internal:11434"><button type="button" class="secondary" id="ollamaCheckButton">測試連線</button></div><small id="ollamaStatus">按「測試連線」讀取可用模型清單。</small></label>
             <label class="field span-2"><span>模型名稱（底模）</span><input name="ollama_model" required value="qwen3.8-27b-heretic-6fcab5-kl:latest" list="ollamaModels"><datalist id="ollamaModels"></datalist><small>要和之後訓練用的底模一致，推理風格才會是底模自己的；llama-server 只載一個模型，填它回報的名稱即可</small></label>
@@ -310,7 +312,7 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=8" defer></script>
+  <script src="/static/app.js?v=10" defer></script>
 </body>
 </html>
 

@@ -70,7 +70,9 @@ Service endpoints:
 
 Open <http://localhost:6003>. Main features:
 
-- Three ready-made presets: FineTome, Complete FABLE, and Gemma 4.
+- Four ready-made presets: FineTome, Complete FABLE, Gemma 4, and Qwen4 MoE
+  (attention-only LoRA, one full epoch at 16k context; keeps the dataset you
+  already picked).
 - **Load past configurations**: pick a historical job from the list and fill
   the form with its full training parameters in one click (HF token excluded).
 - Configure model, data format, LoRA rank/alpha, context length, batch size,
@@ -133,6 +135,11 @@ Docker Hub), update the ARG, rebuild, and re-run a 100-step smoke job. The
 build prints the resolved `python | torch | transformers | trl | unsloth | …`
 versions right after the base image is loaded.
 
+Two packages are upgraded on top of the image: `transformers==5.27.1` (the image
+ships 5.18.0, but Qwen4's `qwen4_moe` needs 5.26+) and `datasets==5.2.0` (needed
+for the matching `huggingface-hub` 2.x). Drop both pins once the base image ships
+transformers 5.26 or newer.
+
 Nightly images since 2026-09 keep the venv at `/opt/unsloth-venv`; the
 Dockerfile symlinks it to `/opt/venv`, so `docker-compose.yml`, this README and
 old job records can keep using `/opt/venv/bin/python`.
@@ -183,8 +190,9 @@ learns to reason in-domain instead of learning to stop.
 - **思考強度** (`--think-level`) picks the reasoning effort: `default` only turns
   thinking on and lets the chat template decide (Qwen4 uses `high`), while
   `low` / `high` / `xhigh` request a level explicitly. The levels follow Qwen4;
-  leave Qwen3.x on `default`. Ollama's `/api/chat` names the top level `max`, so
-  `xhigh` is sent to it as `max`. Use a new output name when you change the
+  leave Qwen3.x on `default`. With Ollama, `xhigh` only works
+  for models whose Modelfile declares `RENDERER qwen4` / `PARSER qwen4`; the job
+  stops with instructions otherwise. Use a new output name when you change the
   level, because finished samples are skipped, not regenerated.
 - Generation through a *local* Ollama holds the GPU, so it is mutually
   exclusive with training jobs; a remote server (RunPod etc.) is not.

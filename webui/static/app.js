@@ -16,31 +16,54 @@ const state = {
   unslothRenderedGpuBusy: null,
 };
 
+const DEFAULT_TARGET_MODULES = "q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj";
+// Qwen4 MoE：只訓練 attention（含 linear attention）。列出 gate/up/down_proj 會讓 Unsloth
+// 替每個專家各建一份 LoRA，35B-A3B 在 r16 約 9.3 億參數，32GB 顯卡放不下。
+const QWEN4_MOE_TARGET_MODULES = "q_proj,k_proj,v_proj,o_proj,in_proj_qkv,in_proj_z,out_proj";
+
+// 與表單初始值相同；每個 preset 都要帶排程欄位，切換時才不會殘留上一個 preset 的值。
+const DEFAULT_SCHEDULE = {
+  learning_rate: 0.0002, warmup_steps: 10, max_steps: 100, num_train_epochs: 1,
+  logging_steps: 5, save_steps: 50, lr_scheduler_type: "linear",
+};
+
 const presets = {
   "qwen-finetome": {
+    ...DEFAULT_SCHEDULE,
     model: "unsloth/Qwen3.5-9B", model_family: "language", output_name: "qwen3.5-finetome",
     dataset: "mlabonne/FineTome-100k", dataset_config: "", dataset_split: "train",
     dataset_format: "sharegpt", source_filter: "", text_field: "text", max_samples: 3000,
     max_seq_length: 4096, load_in_4bit: true, lora_r: 16, lora_alpha: 16,
-    lora_dropout: 0, batch_size: 2, gradient_accumulation_steps: 4,
+    lora_dropout: 0, target_modules: DEFAULT_TARGET_MODULES, batch_size: 2, gradient_accumulation_steps: 4,
     assistant_only_loss: true, packing: false, empty_think: "train", filter_overlength: true,
   },
   "qwen-fable": {
+    ...DEFAULT_SCHEDULE,
     model: "unsloth/Qwen3.5-9B", model_family: "language", output_name: "qwen3.5-fable-agent",
     dataset: "Crownelius/Complete-FABLE.5-traces-2M", dataset_config: "", dataset_split: "train",
     dataset_format: "fable_trace", source_filter: "greghavens/fable-5-coding-and-debugging-traces",
     text_field: "text", max_samples: 3000, max_seq_length: 8192, load_in_4bit: true,
-    lora_r: 16, lora_alpha: 16, lora_dropout: 0, batch_size: 1,
+    lora_r: 16, lora_alpha: 16, lora_dropout: 0, target_modules: DEFAULT_TARGET_MODULES, batch_size: 1,
     gradient_accumulation_steps: 8, assistant_only_loss: true, packing: false, empty_think: "train",
     filter_overlength: true,
   },
   "gemma-finetome": {
+    ...DEFAULT_SCHEDULE,
     model: "unsloth/gemma-4-12b-it", model_family: "multimodal", output_name: "gemma4-12b-finetome",
     dataset: "mlabonne/FineTome-100k", dataset_config: "", dataset_split: "train",
     dataset_format: "sharegpt", source_filter: "", text_field: "text", max_samples: 3000,
     max_seq_length: 2048, load_in_4bit: true, lora_r: 16, lora_alpha: 16,
-    lora_dropout: 0, batch_size: 1, gradient_accumulation_steps: 8,
+    lora_dropout: 0, target_modules: DEFAULT_TARGET_MODULES, batch_size: 1, gradient_accumulation_steps: 8,
     assistant_only_loss: false, packing: false, empty_think: "train", filter_overlength: true,
+  },
+  // 正式訓練用：整份資料跑 1 epoch。不含資料集路徑與格式，從「推理補完」帶入後再套用不會被蓋掉。
+  "qwen4-moe": {
+    model: "/workspace/work/models/Qwen4-35B-A3B-t451-heretic-a7f3fa", model_family: "auto",
+    output_name: "aratako-rp-think-qwen4-35b-r16", max_samples: 0, max_seq_length: 16384, load_in_4bit: true,
+    lora_r: 16, lora_alpha: 16, lora_dropout: 0, target_modules: QWEN4_MOE_TARGET_MODULES,
+    batch_size: 1, gradient_accumulation_steps: 8, learning_rate: 0.0001, warmup_steps: 100,
+    max_steps: 0, num_train_epochs: 1, logging_steps: 5, save_steps: 250, lr_scheduler_type: "cosine",
+    assistant_only_loss: true, packing: false, empty_think: "mask", filter_overlength: true,
   },
 };
 

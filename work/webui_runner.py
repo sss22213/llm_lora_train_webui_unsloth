@@ -33,7 +33,9 @@ def json_tools(value):
 # Qwen3 系列的 chat template 對沒有 reasoning_content 的 assistant 回合會補上
 # 「<think>\n\n</think>\n\n」；只訓練 assistant 時這段落在 loss 區間，等於反覆
 # 教模型「不要思考」。有內容的 think 區塊（真正的推理）不會被動到。
-EMPTY_THINK = re.compile(r"<think>\n\s*</think>\n\n")
+# Qwen4 的 template 補的是沒有換行的「<think></think>」，內容直接接在後面。
+EMPTY_THINK_BLOCKS = ("<think>\n\n</think>\n\n", "<think></think>")
+EMPTY_THINK = re.compile(r"<think>\n\s*</think>\n\n|<think></think>")
 
 
 def strip_empty_think_blocks(text: str) -> str:
@@ -53,20 +55,27 @@ def resolve_empty_think_mode(config: dict) -> str:
     return "strip" if config.get("strip_empty_think") else "train"
 
 
-def mask_empty_think_labels(input_ids, labels, marker, blank) -> list:
-    """把緊接在 assistant marker 後面的空 think token 標成 -100，回傳新的 labels。"""
-    seq = list(marker) + list(blank)
-    n_marker, n_seq = len(marker), len(seq)
+def mask_empty_think_labels(input_ids, labels, marker, *blanks) -> list:
+    """把緊接在 assistant marker 後面的空 think token 標成 -100，回傳新的 labels。
+
+    blanks 是各種空 think 寫法的 token 序列，對到其中一種就遮罩。
+    """
+    marker = list(marker)
+    blanks = [list(blank) for blank in blanks]
+    n_marker = len(marker)
     input_ids = list(input_ids)
     labels = list(labels)
     j = 0
-    while j <= len(input_ids) - n_seq:
-        if input_ids[j] == seq[0] and input_ids[j : j + n_seq] == seq:
-            for k in range(j + n_marker, j + n_seq):
-                labels[k] = -100
-            j += n_seq
-        else:
+    while j <= len(input_ids) - n_marker:
+        if input_ids[j] != marker[0] or input_ids[j : j + n_marker] != marker:
             j += 1
+            continue
+        j += n_marker
+        for blank in blanks:
+            if input_ids[j : j + len(blank)] == blank:
+                labels[j : j + len(blank)] = [-100] * len(blank)
+                j += len(blank)
+                break
     return labels
 
 
@@ -78,6 +87,15 @@ def mask_empty_think_labels(input_ids, labels, marker, blank) -> list:
 # 仍用原本的物件，輸出內容不變。
 def text_tokenizer_of(tokenizer):
     return getattr(tokenizer, "tokenizer", tokenizer)
+
+
+# Qwen4 的 repo 根目錄是 tiktoken 版 tokenizer（切詞與對話編碼都在 remote code）。
+# 不開 trust_remote_code 時 transformers 會用通用規則轉換它：沒有 chat template，
+# 「❤️」、全形數字等的切詞也和官方不同。tokenizer-compat/ 是 Qwen 附的標準格式，
+# 編碼結果與官方一致，有的話就用它。
+def compat_tokenizer_dir(model_name: str) -> str | None:
+    path = Path(model_name) / "tokenizer-compat"
+    return str(path) if (path / "tokenizer.json").is_file() else None
 
 
 def assert_flat_input_ids(dataset) -> None:
@@ -186,10 +204,16 @@ def main(config: dict) -> None:
     except Exception:  # trust_remote_code 等非內建架構沒有對應 modeling 模組
         pass
     event(f"載入模型 {model_name}（{model_family}, max_seq_length={max_seq_length}）")
+    tokenizer_kwargs = {}
+    compat_dir = compat_tokenizer_dir(model_name) if model_family == "language" else None
+    if compat_dir:
+        tokenizer_kwargs["tokenizer_name"] = compat_dir
+        event("使用模型附的 tokenizer-compat/（標準格式 tokenizer 與 chat template）")
     model, tokenizer = model_class.from_pretrained(
         model_name=model_name,
         max_seq_length=max_seq_length,
         load_in_4bit=bool(config.get("load_in_4bit", True)),
+        **tokenizer_kwargs,
     )
     text_tokenizer = text_tokenizer_of(tokenizer)
     if text_tokenizer is not tokenizer:
@@ -546,7 +570,9 @@ def main(config: dict) -> None:
     chat_formats = ("sharegpt", "messages", "messages_json")
     if empty_think == "mask" and dataset_format in chat_formats and model_family != "multimodal":
         marker = text_tokenizer("<|im_start|>assistant\n", add_special_tokens=False)["input_ids"]
-        blank = text_tokenizer("<think>\n\n</think>\n\n", add_special_tokens=False)["input_ids"]
+        blanks = [
+            text_tokenizer(block, add_special_tokens=False)["input_ids"] for block in EMPTY_THINK_BLOCKS
+        ]
         has_labels = "labels" in trainer.train_dataset.column_names
 
         def apply_mask(batch):
@@ -554,16 +580,26 @@ def main(config: dict) -> None:
             labels_col = batch["labels"] if has_labels else ids_col
             return {
                 "labels": [
-                    mask_empty_think_labels(ids, labels, marker, blank)
+                    mask_empty_think_labels(ids, labels, marker, *blanks)
                     for ids, labels in zip(ids_col, labels_col)
                 ]
             }
 
-        before = trainer.train_dataset[0]["labels"] if has_labels else trainer.train_dataset[0]["input_ids"]
+        # 抽前 200 筆回報遮罩量；一個都沒有時要講出來，否則 template 換了寫法也看不出來。
+        checked = min(200, len(trainer.train_dataset))
+        column = "labels" if has_labels else "input_ids"
+        before = [trainer.train_dataset[i][column] for i in range(checked)]
         trainer.train_dataset = trainer.train_dataset.map(apply_mask, batched=True)
-        after = trainer.train_dataset[0]["labels"]
-        newly_masked = sum(1 for a, b in zip(before, after) if b == -100 and a != -100)
-        event(f"樣本 0 遮罩了 {newly_masked // max(len(blank), 1)} 個空 think 區塊（不計 loss）")
+        newly_masked = sum(
+            1
+            for i, old in enumerate(before)
+            for a, b in zip(old, trainer.train_dataset[i]["labels"])
+            if b == -100 and a != -100
+        )
+        if newly_masked:
+            event(f"已遮罩空 think 區塊：前 {checked} 筆共 {newly_masked:,} 個 token 不計 loss")
+        else:
+            event(f"警告：前 {checked} 筆沒有遮罩到任何空 think；若資料有缺推理的回合，請檢查 chat template 的空 think 寫法")
 
     last_checkpoint = get_last_checkpoint(str(checkpoint_dir))
     if last_checkpoint:

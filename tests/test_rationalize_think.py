@@ -228,21 +228,29 @@ def test_think_level_reaches_both_backends():
     assert script.to_openai_payload(payload)["chat_template_kwargs"] == {"enable_thinking": True}
 
 
-def test_ollama_gets_max_for_xhigh(monkeypatch):
-    sent = []
+def test_ollama_xhigh_needs_declared_renderer(monkeypatch):
+    import io
 
-    def fake_urlopen(request, timeout):
-        sent.append(json.loads(request.data)["think"])
-        raise OSError("stop")
+    info = {}
+    monkeypatch.setattr(script.urllib.request, "urlopen", lambda request, timeout: io.BytesIO(json.dumps(info).encode()))
+    # 自己轉的 GGUF：/api/show 沒有 thinking 欄位
+    assert "RENDERER qwen4" in script.ollama_xhigh_problem("http://pod:11434", "mine:q4")
+    info["thinking"] = {"values": [False, "low", "medium", "high", "xhigh", "max"], "default": "high"}
+    assert script.ollama_xhigh_problem("http://pod:11434", "qwen4:35b") is None
 
-    monkeypatch.setattr(script.urllib.request, "urlopen", fake_urlopen)
-    for level in script.THINK_LEVELS:
-        payload = script.build_request(_messages(), 1, "free", "m", 16384, 5120, level)
-        try:
-            script.call_ollama("http://pod:11434", payload, 30)
-        except OSError:
-            pass
-    assert sent == [True, "low", "high", "max"]
+    def down(request, timeout):
+        raise OSError("down")
+
+    monkeypatch.setattr(script.urllib.request, "urlopen", down)
+    assert script.ollama_xhigh_problem("http://pod:11434", "qwen4:35b") is None
+
+
+def test_error_detail_reads_server_message():
+    import io
+
+    body = io.BytesIO('{"error":"Unexpected reasoning effort max"}'.encode())
+    exc = script.urllib.error.HTTPError("http://pod", 500, "Internal Server Error", {}, body)
+    assert "Unexpected reasoning effort max" in script.error_detail(exc)
 
 
 def test_generate_records_level_and_warns_about_mixing(tmp_path, monkeypatch, capsys):
@@ -257,6 +265,7 @@ def test_generate_records_level_and_warns_about_mixing(tmp_path, monkeypatch, ca
         return {"message": {"thinking": "考" * 300, "content": "返事" * 10}, "done_reason": "stop"}
 
     monkeypatch.setattr(script, "call_ollama", answer)
+    monkeypatch.setattr(script, "ollama_xhigh_problem", lambda *args: None)
     args = types.SimpleNamespace(
         out=str(tmp_path), dataset="x", split="train", seed=1, samples=1, turn="last", mode="free", model="m",
         num_ctx=16384, num_predict=5120, ollama="http://pod:8000", api="ollama", api_key="", timeout=30, max_outages=3,

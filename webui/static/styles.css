@@ -128,7 +128,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .active-job .primary { justify-self: start; }
 .empty-state { display: grid; min-height: 120px; place-items: center; padding: 20px; border: 1px dashed var(--hairline); border-radius: 10px; color: var(--ink-tertiary); text-align: center; }
 .preset-section { margin-top: 40px; }
-.preset-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+.preset-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
 .preset-card { min-height: 174px; display: flex; flex-direction: column; align-items: flex-start; padding: 20px; border-radius: 12px; color: var(--ink); text-align: left; cursor: pointer; }
 .preset-card:hover { border-color: var(--hairline-strong); background: var(--surface-2); transform: translateY(-1px); }
 .preset-card strong { margin: 12px 0 4px; font-size: 17px; font-weight: 500; }

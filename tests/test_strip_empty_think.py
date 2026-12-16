@@ -48,3 +48,31 @@ def test_mask_handles_blank_at_the_very_end():
     ids = [1, 2, 3, 4, 5, 6, 5]
     out = runner.mask_empty_think_labels(ids, ids, [1, 2, 3], [4, 5, 6, 5])
     assert out == [1, 2, 3, -100, -100, -100, -100]
+
+
+QWEN4_EMPTY = "<|im_start|>assistant\n<think></think>\n\n「こんにちは」<|im_end|>\n"
+QWEN4_REAL = "<|im_start|>assistant\n<think>考える。</think>答え<|im_end|>\n"
+
+
+def test_qwen4_empty_think_without_newlines_is_stripped():
+    out = runner.strip_empty_think_blocks(QWEN4_EMPTY + QWEN4_REAL)
+    # Qwen4 的內容直接接在 </think> 後，開頭的換行屬於內容，不能一起刪
+    assert out == "<|im_start|>assistant\n\n\n「こんにちは」<|im_end|>\n" + QWEN4_REAL
+
+
+def test_mask_accepts_every_empty_think_spelling():
+    marker, qwen3, qwen4 = [1, 2, 3], [4, 5, 6, 5], [4, 6]
+    #      marker | qwen4 | 內容 | marker | qwen3      | 內容 | marker | 真推理
+    ids = [1, 2, 3, 4, 6, 7, 1, 2, 3, 4, 5, 6, 5, 8, 1, 2, 3, 4, 9, 6, 7, 4, 6]
+    out = runner.mask_empty_think_labels(ids, ids, marker, qwen3, qwen4)
+    masked = [i for i, value in enumerate(out) if value == -100]
+    assert masked == [3, 4, 9, 10, 11, 12]  # 內容裡的 [4, 6] 不在 marker 後，不動
+
+
+def test_compat_tokenizer_is_used_only_when_shipped_locally(tmp_path):
+    assert runner.compat_tokenizer_dir(str(tmp_path)) is None
+    assert runner.compat_tokenizer_dir("org/hub-model") is None
+    compat = tmp_path / "tokenizer-compat"
+    compat.mkdir()
+    (compat / "tokenizer.json").write_text("{}", encoding="utf-8")
+    assert runner.compat_tokenizer_dir(str(tmp_path)) == str(compat)
