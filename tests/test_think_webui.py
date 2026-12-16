@@ -242,8 +242,57 @@ def test_api_key_goes_through_env_not_argv(tmp_path, monkeypatch):
     monkeypatch.setattr(webui_main.urllib.request, "urlopen", fake_urlopen)
     assert webui_main.ollama_models("http://pod:8000", "openai", "secret") == [{"name": "m", "size": None}]
     assert seen["auth"] == "Bearer secret"
-    probe = client.get("/api/think/ollama", params={"url": "http://pod:8000", "api": "openai", "api_key": "secret"})
+    probe = client.get("/api/think/ollama", params={"url": "http://pod:8000", "api": "openai"},
+                       headers={"X-Inference-Api-Key": "secret"})
     assert probe.status_code == 200 and probe.json()["models"] == [{"name": "m", "size": None}]
+
+
+def test_api_key_reaches_the_script_but_is_never_stored(tmp_path, monkeypatch):
+    script = tmp_path / "fake_think.py"
+    script.write_text(
+        """import os, sys
+from pathlib import Path
+out = Path(sys.argv[sys.argv.index("--out") + 1])
+out.mkdir(parents=True, exist_ok=True)
+(out / "generated.jsonl").write_text(str(os.environ.get("THINK_API_KEY") == "secret-key"))
+""",
+        encoding="utf-8",
+    )
+    think_jobs = tmp_path / "think_jobs"
+    think_jobs.mkdir()
+    monkeypatch.setattr(webui_main, "THINK_SCRIPT", script)
+    monkeypatch.setattr(webui_main, "THINK_JOBS_DIR", think_jobs)
+    monkeypatch.setattr(webui_main, "DATASETS_DIR", tmp_path / "datasets")
+    monkeypatch.setattr(webui_main, "WORK_DIR", tmp_path)
+    monkeypatch.setattr(webui_main, "manager", types.SimpleNamespace(list=lambda: []))
+    local = ThinkJobManager()
+    monkeypatch.setattr(webui_main, "think_manager", local)
+
+    created = client.post("/api/think/generate", json={"output_name": "demo", "api": "openai", "api_key": "secret-key"})
+    assert created.status_code == 202
+    job_id = created.json()["id"]
+    deadline = time.monotonic() + 5
+    while local.get(job_id).status in ("queued", "running") and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    assert local.get(job_id).status == "completed"
+    assert (tmp_path / "datasets" / "demo" / "generated.jsonl").read_text() == "True"
+    assert "secret-key" not in created.text + client.get("/api/think/jobs").text
+    stored = [path for path in tmp_path.rglob("*") if path.is_file() and path != script]
+    assert stored and all("secret-key" not in path.read_text(encoding="utf-8") for path in stored)
+    assert local.job_api_keys == {}
+
+
+def test_api_keys_in_old_records_are_removed_on_load(tmp_path, monkeypatch):
+    record = tmp_path / "old" / "job.json"
+    record.parent.mkdir()
+    record.write_text(json.dumps({
+        "id": "old", "kind": "generate", "status": "completed", "output_directory": "/x",
+        "created_at": "2026-01-01T00:00:00+00:00", "request": {"output_name": "demo", "api_key": "secret-key"},
+    }), encoding="utf-8")
+    monkeypatch.setattr(webui_main, "THINK_JOBS_DIR", tmp_path)
+    assert ThinkJobManager().get("old").request == {"output_name": "demo"}
+    assert "secret-key" not in record.read_text(encoding="utf-8")
 
 
 def test_generate_command_passes_think_level(tmp_path):

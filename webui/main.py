@@ -19,7 +19,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Header, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -481,7 +481,8 @@ class ThinkGenerateRequest(BaseModel):
     api: Literal["ollama", "openai"] = "ollama"
     ollama_url: str = Field(default=OLLAMA_URL, min_length=1, max_length=300)
     ollama_model: str = Field(default=DEFAULT_THINK_MODEL, min_length=1, max_length=200)
-    api_key: str = Field(default="", max_length=300)  # vLLM --api-key；經環境變數交給腳本，不進命令列
+    # vLLM --api-key；經環境變數交給腳本，不進命令列、任務紀錄與 API 回應
+    api_key: str = Field(default="", max_length=300, exclude=True, repr=False)
     samples: int = Field(default=1000, ge=1, le=500_000)
     turn: Literal["last", "random"] = "last"
     parallel: int = Field(default=4, ge=1, le=32)
@@ -606,6 +607,7 @@ class ThinkJobManager:
         self.lock = threading.RLock()
         self.jobs: dict[str, ThinkJob] = {}
         self.processes: dict[str, subprocess.Popen] = {}
+        self.job_api_keys: dict[str, str] = {}  # 只留在記憶體，任務啟動時取出
         self._load_jobs()
 
     def _job_dir(self, job_id: str) -> Path:
@@ -622,6 +624,9 @@ class ThinkJobManager:
         for metadata in THINK_JOBS_DIR.glob("*/job.json"):
             try:
                 job = ThinkJob(**json.loads(metadata.read_text(encoding="utf-8")))
+                if "api_key" in job.request:  # 舊版把 key 明文存進紀錄，載入時清掉
+                    del job.request["api_key"]
+                    self._persist(job)
                 if job.status in ("queued", "running"):
                     job.status = "failed"
                     job.finished_at = utc_now()
@@ -661,7 +666,9 @@ class ThinkJobManager:
             for job in self.running()
         )
 
-    def create(self, kind: str, request: dict, command: list[str], output_directory: Path) -> ThinkJob:
+    def create(
+        self, kind: str, request: dict, command: list[str], output_directory: Path, api_key: str = ""
+    ) -> ThinkJob:
         with self.lock:
             # 生成與組資料集可以並行（build 只讀 generated.jsonl，會略過寫到一半的行），
             # 但同類任務一次只能一個。
@@ -683,6 +690,8 @@ class ThinkJobManager:
             )
             self._job_dir(job_id).mkdir(parents=True, exist_ok=False)
             self.jobs[job_id] = job
+            if api_key:
+                self.job_api_keys[job_id] = api_key
             self._persist(job)
             threading.Thread(target=self._run, args=(job_id,), daemon=True).start()
             return job
@@ -692,6 +701,7 @@ class ThinkJobManager:
         log_path = job_dir / "run.log"
         with self.lock:
             job = self.jobs[job_id]
+            api_key = self.job_api_keys.pop(job_id, "")
             if job.status == "cancelled":
                 job.finished_at = utc_now()
                 self._persist(job)
@@ -705,8 +715,8 @@ class ThinkJobManager:
         token = hf_token_store.get()
         if token:
             environment.update({"HF_TOKEN": token, "HUGGING_FACE_HUB_TOKEN": token})
-        if job.request.get("api_key"):
-            environment["THINK_API_KEY"] = str(job.request["api_key"])
+        if api_key:
+            environment["THINK_API_KEY"] = api_key
 
         try:
             with log_path.open("ab", buffering=0) as log:
@@ -1027,7 +1037,8 @@ def create_think_generate(request: ThinkGenerateRequest):
         )
         (out_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         job = think_manager.create(
-            "generate", request.model_dump(), think_generate_command(request, out_dir), out_dir
+            "generate", request.model_dump(), think_generate_command(request, out_dir), out_dir,
+            api_key=request.api_key,
         )
         return think_manager.serialize(job)
     except OSError as exc:
@@ -1090,7 +1101,8 @@ def list_think_datasets():
 def probe_ollama(
     url: str = Query(default=OLLAMA_URL, min_length=1, max_length=300),
     api: Literal["ollama", "openai"] = Query(default="ollama"),
-    api_key: str = Query(default="", max_length=300),
+    # 用 header 傳：放在網址裡會被寫進伺服器的存取紀錄
+    api_key: str = Header(default="", max_length=300, alias="X-Inference-Api-Key"),
 ):
     try:
         return {"url": url.strip().rstrip("/"), "api": api, "models": ollama_models(url, api, api_key.strip())}

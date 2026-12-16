@@ -828,7 +828,9 @@ async function checkOllama() {
   button.disabled = true;
   setText("#ollamaCheckButton", () => t("連線中..."));
   try {
-    const result = await api(`/api/think/ollama?url=${encodeURIComponent(url)}&api=${encodeURIComponent(backend)}&api_key=${encodeURIComponent(apiKey)}`);
+    const result = await api(`/api/think/ollama?url=${encodeURIComponent(url)}&api=${encodeURIComponent(backend)}`, {
+      headers: apiKey ? { "X-Inference-Api-Key": apiKey } : {},
+    });
     $("#ollamaModels").innerHTML = result.models.map((model) => `<option value="${escapeHtml(model.name)}"></option>`).join("");
     setText("#ollamaStatus", () => t("已連線 {url}（{backend}），{n} 個模型可從下拉選單挑選", {
       url: result.url, backend: backend === "openai" ? t("OpenAI 相容 /v1") : "Ollama", n: result.models.length,
