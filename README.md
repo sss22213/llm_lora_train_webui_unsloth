@@ -5,7 +5,8 @@ A LoRA/QLoRA fine-tuning environment built on the official
 RTX 5090 (Blackwell, sm_120). Target models: Gemma 4 12B, the Qwen3.5 / 3.6 /
 3.8 family, and Qwen4 35B-A3B (MoE). Ships with the **LoRA Forge WebUI** for creating, cancelling,
 resuming, and monitoring training jobs from the browser, including one-click
-reuse of past training configurations.
+reuse of past training configurations and updating Unsloth through A/B slots
+without rebuilding the image.
 
 ## Directory layout
 
@@ -82,6 +83,13 @@ Open <http://localhost:6003>. Main features:
 - Only one GPU training job runs at a time; background training, live logs,
   cancellation, and checkpoint resume.
 - Scans `work/outputs` for completed PEFT adapters.
+- **Unsloth A/B slots** (Unsloth 版本 page): update unsloth + unsloth_zoo to the
+  latest upstream without rebuilding the image. The new pair is built and tested
+  in the unused slot and goes live only if it passes; one click rolls back. See
+  [Unsloth A/B slots](#unsloth-ab-slots-update-without-rebuilding).
+- **Reasoning distillation** (推理補完 page): let the base model add `<think>`
+  reasoning to chat datasets that have none. See
+  [Reasoning distillation](#reasoning-distillation-推理補完).
 - The HF token is written only to `webui-data/hf_token`, never into job JSON
   or logs.
 
@@ -156,7 +164,7 @@ transformers. If the training log stops showing the「Unsloth 快取修補」lin
 after an upgrade, upstream has fixed the bug and this patch can be removed.
 See [work/patches/README.md](work/patches/README.md) for details.
 
-## Base image and Unsloth versions
+## Base image
 
 The training stack (unsloth, unsloth_zoo, transformers, trl, torch) is the one
 shipped inside the official `unsloth/unsloth` image, pinned **by digest** in the
@@ -176,7 +184,7 @@ Nightly images since 2026-09 keep the venv at `/opt/unsloth-venv`; the
 Dockerfile symlinks it to `/opt/venv`, so `docker-compose.yml`, this README and
 old job records can keep using `/opt/venv/bin/python`.
 
-### Updating unsloth + unsloth_zoo without rebuilding (A/B slots)
+## Unsloth A/B slots: update without rebuilding
 
 The image's own unsloth / unsloth_zoo are the baseline ("映像檔內建"). The
 WebUI's **Unsloth 版本** page can put a newer pair on top of it without touching
@@ -192,7 +200,7 @@ the image:
 - Training jobs started afterwards get the active slot through `PYTHONPATH`
   (and their own compile cache under `work/unsloth_compiled_cache/slot-<A|B>/`).
   Each job records which slot and commits it ran with.
-- **啟用** switches between 映像檔內建, slot A and slot B at any time, and
+- **啟用** switches between 映像檔內建, slot A and slot B, and
   **退回上一個版本** returns to whatever was active before. Switching is refused
   while a training job is queued or running.
 - torch, transformers, trl and the rest still come from the image. When a new
