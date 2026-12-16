@@ -59,6 +59,7 @@ button { color: inherit; }
 .brand-suffix { color: var(--ink-tertiary); font-weight: 400; }
 .top-actions { display: flex; align-items: center; gap: 10px; }
 .system-chip, .docs-link { min-height: 32px; display: inline-flex; align-items: center; gap: 8px; padding: 5px 10px; border: 1px solid var(--hairline); border-radius: 8px; background: var(--surface-1); color: var(--ink-subtle); font-size: 12px; text-decoration: none; }
+.top-actions .language-select { width: auto; min-height: 32px; padding: 4px 8px; background: var(--surface-1); color: var(--ink-subtle); font-size: 12px; cursor: pointer; }
 .docs-link:hover { color: var(--ink); border-color: var(--hairline-strong); }
 .status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ink-tertiary); }
 .status-dot.ok { background: var(--success); box-shadow: 0 0 0 3px rgba(39, 166, 68, .12); }
@@ -163,8 +164,8 @@ textarea { resize: vertical; }
 input:hover, select:hover, textarea:hover { border-color: var(--hairline-strong); }
 input:focus, select:focus, textarea:focus { border-color: var(--primary-focus); box-shadow: 0 0 0 3px rgba(94, 105, 209, .18); }
 input::placeholder { color: var(--ink-tertiary); }
-.toggle-field { min-height: 54px; display: flex; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--hairline); border-radius: 8px; background: #0a0a0b; cursor: pointer; }
-.toggle-field input { position: absolute; opacity: 0; pointer-events: none; }
+.toggle-field { position: relative; min-height: 54px; display: flex; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--hairline); border-radius: 8px; background: #0a0a0b; cursor: pointer; }
+.toggle-field input { position: absolute; width: 1px; min-height: 0; opacity: 0; pointer-events: none; }
 .toggle-field > span:last-child { display: grid; }
 .toggle-field strong { color: var(--ink-muted); font-size: 13px; font-weight: 500; }
 .toggle { position: relative; flex: 0 0 auto; width: 34px; height: 19px; border-radius: 999px; background: var(--surface-3); box-shadow: inset 0 0 0 1px var(--hairline-strong); }
