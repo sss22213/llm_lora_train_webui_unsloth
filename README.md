@@ -1,262 +1,346 @@
 # LoRA Forge — Unsloth LoRA/QLoRA Training Environment
 
-A LoRA/QLoRA fine-tuning environment built on the official
-[Unsloth](https://github.com/unslothai/unsloth) Docker image, targeting the
-RTX 5090 (Blackwell, sm_120). Target models: Gemma 4 12B, the Qwen3.5 / 3.6 /
-3.8 family, and Qwen4 35B-A3B (MoE). Ships with the **LoRA Forge WebUI** for creating, cancelling,
-resuming, and monitoring training jobs from the browser, including one-click
-reuse of past training configurations and updating Unsloth through A/B slots
+**English** | [繁體中文](README_TW.md)
+
+LoRA Forge is a self-hosted environment for fine-tuning language models with LoRA
+or QLoRA. It packages the official [Unsloth](https://github.com/unslothai/unsloth)
+Docker image together with a browser UI that creates, monitors, cancels and resumes
+training jobs, fills in missing reasoning in chat datasets, and updates Unsloth
 without rebuilding the image.
 
-## Directory layout
+It is developed and tested on a single RTX 5090 (32 GB, Blackwell, sm_120). Target
+models are Gemma 4 12B, the Qwen3.5 / 3.6 / 3.8 family, and Qwen4 35B-A3B (MoE).
 
-```
-llm_lora_train/
-├── Dockerfile             # Official unsloth/unsloth image (pinned by digest) + LoRA Forge deps
-├── docker-compose.yml     # GPU (Docker native CDI), ports, volumes
-├── .env.example           # Environment variable template (copy to .env)
-├── DESIGN.md              # WebUI design system (Linear-style dark theme)
-├── patches/               # Managed patches applied to Unsloth A/B slots (see below)
-├── webui/                 # LoRA Forge FastAPI backend + vanilla JS frontend
-├── tests/                 # pytest suite (mounted read-only in the container)
-├── webui-data/            # WebUI jobs, logs, private HF token (created at runtime, not in VCS)
-└── work/                  # Mounted at /workspace/work
-    ├── webui_runner.py    # Generic Unsloth training runner used by the WebUI
-    ├── rationalize_think.py       # Reasoning distillation (推理補完, see below)
-    ├── prepare_blind_captions.py  # Scene → A1111 tag dataset (unfinished, see below)
-    ├── patches/           # Unsloth compiled-cache auto-repair (see below)
-    └── check_env.py       # Environment health-check script
-```
+## Contents
 
-## Prerequisites
+- [Features](#features)
+- [Quick start](#quick-start)
+- [Services and security](#services-and-security)
+- [WebUI guide](#webui-guide)
+- [Training settings](#training-settings)
+- [Training Qwen4 35B-A3B (MoE)](#training-qwen4-35b-a3b-moe)
+- [Reasoning distillation](#reasoning-distillation)
+- [Unsloth A/B slots: update without rebuilding](#unsloth-ab-slots-update-without-rebuilding)
+- [Command-line scripts](#command-line-scripts)
+- [HTTP API](#http-api)
+- [Environment internals](#environment-internals)
+- [Development](#development)
+- [License](#license)
 
-- NVIDIA driver and [nvidia-container-toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/index.html) ≥ 1.19,
-  with the CDI spec `/etc/cdi/nvidia.yaml` generated (usually kept up to date by
-  `nvidia-cdi-refresh.service`; otherwise run
-  `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`)
-- Docker ≥ 28 (compose mounts the GPU via Docker native CDI)
-- Add yourself to the docker group (one-time):
+## Features
+
+| Feature | What it does |
+|---|---|
+| [Training jobs](#new-training) | Create LoRA / QLoRA jobs from a form, with four presets and six data formats |
+| [Job history](#job-history) | Live logs, cancel, retry from the last checkpoint, reuse past settings |
+| [Adapter library](#adapters) | Lists finished PEFT adapters with base model, rank, size and path |
+| [Reasoning distillation](#reasoning-distillation) | Has the base model write `<think>` reasoning for chat datasets that have none |
+| [Unsloth A/B slots](#unsloth-ab-slots-update-without-rebuilding) | Updates unsloth + unsloth_zoo, tests the new pair before using it, rolls back in one click |
+| [Monitoring](#overview) | GPU load, VRAM, temperature, disk space and the current job |
+| [Five languages](#interface-language) | Traditional Chinese, English, Japanese, Korean, Simplified Chinese |
+| [Command-line scripts](#command-line-scripts) | Environment check, smoke tests, tool-calling training, terminal chat, dataset preparation |
+
+## Quick start
+
+### Prerequisites
+
+- An NVIDIA driver and
+  [nvidia-container-toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/index.html)
+  1.19 or newer, with the CDI spec `/etc/cdi/nvidia.yaml` generated. It is usually
+  kept up to date by `nvidia-cdi-refresh.service`; otherwise run
+  `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`.
+- Docker 28 or newer (the GPU is attached through Docker's native CDI support).
+- Your user in the `docker` group (one-time):
 
 ```bash
 sudo usermod -aG docker $USER
 newgrp docker   # or log out and back in
 ```
 
-## Usage
+### Install and start
 
 ```bash
-cp .env.example .env       # fill in HF_TOKEN (required for gated models such as Gemma)
-
-docker compose build       # first build (pulls the official image; large, takes a while)
-docker compose up -d       # start
-docker compose exec unsloth python /workspace/work/check_env.py   # health check
-
-docker compose exec unsloth bash   # shell into the container
+cp .env.example .env       # set JUPYTER_PASSWORD and HF_TOKEN
+docker compose build       # the first build pulls the official image; large, takes a while
+docker compose up -d
+docker compose exec unsloth python /workspace/work/check_env.py   # check GPU, CUDA and Unsloth
 ```
 
-Service endpoints:
+`HF_TOKEN` is needed for gated models such as Gemma. It can also be entered later in
+the training form.
+
+### Your first training job
+
+1. Open <http://localhost:6003>.
+2. On **Overview**, pick the **Qwen 3.5 + FineTome** preset. It runs 100 steps on
+   3,000 samples, enough to check the whole pipeline.
+3. Press **Start training** and follow the log under **Job history**.
+4. The finished adapter appears under **Adapters** and in
+   `work/outputs/<name>-<id>/adapter/`.
+
+## Services and security
 
 | Service | Location |
 |---|---|
 | LoRA Forge WebUI | http://localhost:6003 |
-| JupyterLab | http://localhost:6001 (password = `JUPYTER_PASSWORD` in `.env`) |
+| WebUI API documentation | http://localhost:6003/api/docs |
+| JupyterLab | http://localhost:6001 (password: `JUPYTER_PASSWORD` in `.env`) |
 | Unsloth Studio (optional) | http://localhost:6002 |
 | SSH | port 6022 |
 
-> **Security**: the WebUI has no authentication, and the compose port bindings
-> listen on all interfaces. If the machine is not on a trusted network, change
-> `"6003:8080"` in `docker-compose.yml` to `"127.0.0.1:6003:8080"` and access
-> it through an SSH port forward. Do not expose it directly to the internet
-> without authentication and TLS.
+> **The WebUI has no authentication, and the compose ports listen on all
+> interfaces.** On an untrusted network, change `"6003:8080"` in
+> `docker-compose.yml` to `"127.0.0.1:6003:8080"` and connect through an SSH port
+> forward. Do not expose it to the internet without authentication and TLS.
 
-## LoRA Forge WebUI
+How secrets are stored:
 
-Open <http://localhost:6003>. Main features:
+- **The Hugging Face token** is written only to `webui-data/hf_token` (mode 0600),
+  never to job settings or logs. Without one, jobs use `HF_TOKEN` from `.env`.
+- **The API key for a reasoning server** is passed to that job only and kept in
+  memory. It is never written to job records, logs or the command line, so enter it
+  again when you resume a run.
 
-- Four ready-made presets: FineTome, Complete FABLE, Gemma 4, and Qwen4 MoE
-  (attention-only LoRA, one full epoch at 16k context; keeps the dataset you
-  already picked).
-- **Load past configurations**: pick a historical job from the list and fill
-  the form with its full training parameters in one click (HF token excluded).
-- Configure model, data format, LoRA rank/alpha, context length, batch size,
-  and training schedule.
-- Only one GPU training job runs at a time; background training, live logs,
-  cancellation, and checkpoint resume.
-- Scans `work/outputs` for completed PEFT adapters.
-- **Unsloth A/B slots** (Unsloth 版本 page): update unsloth + unsloth_zoo to the
-  latest upstream without rebuilding the image. The new pair is built and tested
-  in the unused slot and goes live only if it passes; one click rolls back. See
-  [Unsloth A/B slots](#unsloth-ab-slots-update-without-rebuilding).
-- **Reasoning distillation** (推理補完 page): let the base model add `<think>`
-  reasoning to chat datasets that have none. See
-  [Reasoning distillation](#reasoning-distillation-推理補完).
-- The HF token is written only to `webui-data/hf_token`, never into job JSON
-  or logs.
+## WebUI guide
 
-Tests:
+### Interface language
 
-```bash
-docker compose run --rm --no-deps --entrypoint /opt/venv/bin/pytest webui -q /workspace/tests
-node --check webui/static/app.js
-```
+Choose the language from the menu in the top bar: 繁體中文, English, 日本語, 한국어 or
+简体中文. The first visit follows the browser's language, and falls back to English if
+none of them match. The choice is remembered in that browser. Switching does not
+reload the page, so a half-filled form is kept.
+
+Messages from the server are translated too. Job logs are not: they show the
+training process's own output, where LoRA Forge's lines are in Traditional Chinese.
+
+### Overview
+
+- Service health, GPU utilization, VRAM, temperature and free disk space, refreshed
+  every 8 seconds.
+- The current job, with a link to its live log.
+- The four presets as starting points.
+
+### New training
+
+The form has four parts: model and output, dataset, LoRA configuration, and
+optimization and schedule. A summary beside it shows the effective batch size,
+training length and precision before you start. All options are explained in
+[Training settings](#training-settings).
+
+**Presets** fill in the form and can be adjusted afterwards:
+
+| Preset | Model | Data | Length | Notes |
+|---|---|---|---|---|
+| Qwen Chat | `unsloth/Qwen3.5-9B` | FineTome-100k, 3,000 samples | 100 steps | Smoke test on general chat; 4k context |
+| Qwen FABLE | `unsloth/Qwen3.5-9B` | Complete-FABLE traces, 3,000 samples | 100 steps | Tool calls and coding traces; trains only the final answer; 8k context |
+| Gemma 4 | `unsloth/gemma-4-12b-it` | FineTome-100k, 3,000 samples | 100 steps | Language layers only, vision tower untouched; 2k context |
+| Qwen4 MoE | Local Qwen4 35B-A3B | Keeps the dataset you already chose, all samples | 1 epoch | A full run, not a smoke test; see [Training Qwen4](#training-qwen4-35b-a3b-moe) |
+
+**Load past settings** refills the form from any earlier job. The Hugging Face token
+is not part of it.
+
+### Job history
+
+- The log updates live while a job runs. Closing the page does not stop the job.
+- **Cancel** stops the training process. Checkpoints already saved are kept.
+- **Retry** is available for failed and cancelled jobs. It uses the same settings and
+  output directory, and resumes from the last checkpoint if there is one.
+- **Load settings** copies a job's settings into a new form.
+- Each job records the Unsloth slot and commits it ran with.
+
+Only one training job runs at a time. Training and reasoning generation on a local
+server also exclude each other, because both need the GPU.
+
+> **Restarting or recreating the `lora-webui` container ends a running training
+> job.** It is then marked as failed, and Retry continues from the last checkpoint.
+
+Each job writes to `work/outputs/<output name>-<first 6 characters of the job ID>/`:
+
+| Path | Contents |
+|---|---|
+| `adapter/` | The finished LoRA adapter and tokenizer |
+| `checkpoints/` | The two most recent checkpoints |
+| `run_config.json` | The settings the job ran with |
+| `metrics.json` | Training metrics, sample count and peak VRAM |
+
+### Adapters
+
+Scans `work/outputs/` for finished PEFT adapters and shows the base model, rank, size
+and completion time. The path can be copied with one click; it is the path inside the
+container.
+
+### Reasoning distillation page
+
+Generates missing reasoning for a dataset and builds a training file from it. See
+[Reasoning distillation](#reasoning-distillation).
+
+### Unsloth version page
+
+Updates, switches and rolls back Unsloth. See
+[Unsloth A/B slots](#unsloth-ab-slots-update-without-rebuilding).
+
+## Training settings
+
+### Model and output
+
+| Setting | Meaning |
+|---|---|
+| Source model | A Hugging Face model ID, or a path inside the container such as `/workspace/work/models/<name>`. It must be safetensors; a GGUF cannot be trained |
+| Model loader | **Auto-detect** treats names containing `gemma-4` or `-vl` as multimodal and everything else as text. Choose manually if the name is misleading |
+| Output name | Letters, digits, `.`, `_` and `-`. A short job ID is appended |
+| HF Hub Token | Optional; saved for later jobs |
+| Load in 4-bit (QLoRA) | Greatly reduces the VRAM the model needs. Turn it off for 16-bit LoRA |
+
+### Dataset
+
+The dataset is a Hugging Face ID or a path inside the container, for example
+`/workspace/work/datasets/<name>`.
+
+| Data format | Expected columns | What is trained |
+|---|---|---|
+| ShareGPT conversations | `conversations` (falls back to `messages`) | Roles are normalized, then the model's chat template is applied |
+| OpenAI messages / tools | `messages`, optional `tools` | The model's chat template, including tool definitions and `reasoning_content` if the template supports them |
+| r0b0tlab trace | `messages` / `tools`, or `messages_json` / `tools_json` | Agent traces, including those stored as JSON strings |
+| Prompt + completion | `prompt`, `completion`, optional `tools` | The completion only |
+| Plain text column | The column you name (default `text`) | The whole text |
+| Complete FABLE row_json | `row_json` | The final assistant message of each trace; traces that cannot be converted are skipped |
+
+| Setting | Meaning |
+|---|---|
+| Config | The subset to load, for datasets that have several. If no subset has that name, the data directory with that name is tried |
+| Split | For example `train`, or a slice such as `train[:1000]` |
+| Max samples | 0 uses all samples. The source filter runs before this limit |
+| Original source filter | FABLE only: keeps rows whose `first_source_dataset` matches |
+| Drop overlong traces | **FABLE only**: drops traces longer than the context. In every other format, longer samples are cut off at the end |
+
+### LoRA configuration
+
+| Setting | Meaning |
+|---|---|
+| Rank (r), Alpha, Dropout | LoRA size, scaling and dropout |
+| Context | Maximum sample length in tokens, from 2,048 to 32,768. Longer contexts need more VRAM |
+| Target modules | Comma-separated layer names. The default covers attention and MLP projections. Multimodal models ignore this field and train all attention and MLP layers of the language part |
+| Train on assistant turns only | Computes the loss on assistant replies only, in chat formats. Prompt + completion and FABLE always train only the completion; plain text always trains everything |
+| Pack short samples | Joins short samples to fill the context. Not recommended for long agent traces |
+| Empty think blocks | What to do when the chat template adds an empty `<think>` to replies without reasoning; see below |
+
+**Empty think blocks** apply to the chat formats. Real reasoning is never affected.
+
+- **Train as is**: the empty block counts toward the loss. On a dataset without
+  reasoning, this teaches the model to skip thinking.
+- **Mask from the loss** (recommended): the block stays in the context but is not a
+  training target. Text models only.
+- **Remove**: the block is deleted and the reply follows the assistant header directly.
+
+### Optimization and schedule
+
+| Setting | Meaning |
+|---|---|
+| Batch size, Gradient accumulation | Multiplied together, they give the effective batch size |
+| Learning rate, Warmup steps, Weight decay | Standard optimizer settings |
+| Max steps, Epochs | Epochs are used only when Max steps is 0 |
+| Log every, Save every | Intervals in steps for logging and checkpoints |
+| Optimizer | AdamW 8-bit (less VRAM) or AdamW Torch |
+| Scheduler | Linear, Cosine or Constant |
+| Seed | Fixes the random state |
 
 ## Training Qwen4 35B-A3B (MoE)
 
-1. Put the safetensors weights under `work/models/<name>/` (a GGUF cannot be
-   trained) and free the GPU, e.g. unload any Ollama model.
-2. Pick the dataset. For a 推理補完 dataset, press "用它建立訓練".
-3. Apply the **Qwen4 MoE** preset. It keeps the dataset path and format, but sets
-   max samples to 0 (all) and masks empty `<think>` blocks. Change the model path
-   if yours differs; the default lives in `webui/static/app.js`.
+1. Put the safetensors weights under `work/models/<name>/` and free the GPU, for
+   example by unloading any Ollama model.
+2. Choose the dataset. For one made with reasoning distillation, press
+   **Train with this**.
+3. Apply the **Qwen4 MoE** preset. It keeps the dataset path and format, sets Max
+   samples to 0 (all) and masks empty think blocks. Change the model path if yours
+   differs; the default is in `webui/static/app.js`.
 
-The preset trains attention only: `q_proj,k_proj,v_proj,o_proj` for the full
-attention layers and `in_proj_qkv,in_proj_z,out_proj` for the linear attention
-layers (30 of 40). Leave out `gate_proj,up_proj,down_proj`: Unsloth would add a
-separate LoRA for each of the 256 experts per layer, about 930M parameters at r16
-versus 14M for attention only, which does not fit next to the model in 32 GB.
+The preset trains attention only: `q_proj,k_proj,v_proj,o_proj` in the full attention
+layers and `in_proj_qkv,in_proj_z,out_proj` in the linear attention layers (30 of 40).
+Leave out `gate_proj,up_proj,down_proj`. With them, Unsloth adds a separate LoRA for
+each of the 256 experts per layer: about 930M parameters at rank 16 instead of 14M,
+which does not fit next to the model in 32 GB.
 
-With 4-bit loading, Unsloth quantizes only the routed experts and keeps attention
-in 16 bit. On an RTX 5090, samples of about 2k tokens run at roughly 3.7 s per
-step (batch 1 × 8), using about 29 GB. The first step takes about two minutes to
-compile.
+With 4-bit loading, Unsloth quantizes only the routed experts and keeps attention in
+16-bit. On an RTX 5090, samples of about 2k tokens take roughly 3.7 s per step (batch
+1 × 8) and about 29 GB of VRAM. The first step takes about two minutes to compile.
 
 Things to know:
 
-- **移除過長 trace only applies to the FABLE format.** In other formats, samples
-  longer than the context are cut at the end, which is where a distilled answer
-  sits. Choose a context that fits the longest sample.
-- **Reasoning effort is not passed to the chat template**, so Qwen4 training text
+- **Choose a context that fits your longest sample.** Longer samples are cut at the
+  end, which is where a distilled answer sits. "Drop overlong traces" does not help
+  here, because it applies to FABLE only.
+- **The thinking effort is not passed to the chat template.** Qwen4 training text
   always says `high`, even if the reasoning was generated at `low` or `xhigh`.
-- When the model ships a `tokenizer-compat/` directory, the runner uses it for the
-  tokenizer and chat template.
+- If the model ships a `tokenizer-compat/` directory, its tokenizer and chat template
+  are used.
 
-## GPU access: Docker native CDI
+## Reasoning distillation
 
-The compose file uses Docker native CDI (`driver: cdi` + `nvidia.com/gpu=all`)
-instead of `gpus: all`. Rationale: the legacy nvidia runtime hook edits device
-permissions outside of cgroups, so any `systemctl daemon-reload` on the host
-can revoke GPU access from long-running containers (symptom: training suddenly
-fails with `Can't initialize NVML`). CDI writes device permissions into the OCI
-spec where systemd can see them, fixing this for good. The setting is scoped to
-this project only — it does not touch the global mode in
-`/etc/nvidia-container-runtime/config.toml` and does not affect other
-containers on the machine that use `gpus: all`.
+Chat datasets that contain only `role` and `content` teach a thinking model to skip
+its `<think>` phase. Reasoning distillation prevents that. The base model reads the
+same system prompt and history, thinks, and writes a reply; its reasoning is stored as
+`reasoning_content`. Chat templates such as Qwen's render that as a real `<think>`
+block, so the LoRA learns to reason within the dataset's domain.
 
-## work/patches — Unsloth compiled-cache auto-repair
+The source dataset must have a `messages` column (`role` / `content`).
 
-unsloth_zoo decompiles transformers modules with `inspect.getsource` to
-generate `work/unsloth_compiled_cache/`. The `@force_accelerate_hooks`
-decorator in transformers 5.14 lacks `functools.wraps`, so the generated code
-for Qwen3.5/3.6 (the GatedDeltaNet layer) crashes with
-`NameError: name 'args' is not defined`.
+### Workflow
 
-`webui_runner.py` runs a two-layer guard at every training start:
+1. Open **Reasoning distillation**, enter the source dataset and the inference server,
+   and press **Test connection** to list its models. Use the same base model you will
+   train.
+2. Press **Start generating**. The run can be cancelled and continued: submitting the
+   same output name again skips finished samples.
+3. Press **Build train.jsonl** on the dataset card. This applies the length limits and
+   can be done while generation is still running.
+4. Press **Train with this** to fill in the training form with the messages format and
+   empty think blocks masked.
 
-1. `patches/sanitize_unsloth_cache.py`: scans the existing cache and repairs
-   broken forward stubs (unfixable files are deleted so unsloth regenerates
-   them).
-2. Restores the decorated forwards of the transformers module actually in use
-   (looked up via `AutoConfig.model_type`), preventing broken caches from
-   being regenerated after upgrades.
+Results are written to `work/datasets/<output name>/`:
 
-No manual steps are needed after upgrading unsloth / unsloth_zoo /
-transformers. If the training log stops showing the「Unsloth 快取修補」line
-after an upgrade, upstream has fixed the bug and this patch can be removed.
-See [work/patches/README.md](work/patches/README.md) for details.
+| File | Contents |
+|---|---|
+| `generated.jsonl` | Every generated sample, including rejected ones |
+| `train.jsonl` | The training set |
+| `meta.json` | Source dataset, model, mode and effort |
+| `build_stats.json` | Counts and limits of the last build |
 
-## Base image
+### Settings
 
-The training stack (unsloth, unsloth_zoo, transformers, trl, torch) is the one
-shipped inside the official `unsloth/unsloth` image, pinned **by digest** in the
-`Dockerfile` (`ARG UNSLOTH_IMAGE`). `docker compose build` therefore never
-changes the environment silently; to move to a newer image, pick a digest
-(`docker buildx imagetools inspect unsloth/unsloth:<tag>` or the tag list on
-Docker Hub), update the ARG, rebuild, and re-run a 100-step smoke job. The
-build prints the resolved `python | torch | transformers | trl | unsloth | …`
-versions right after the base image is loaded.
+| Setting | Meaning |
+|---|---|
+| Mode | **free** (recommended): the model thinks and replies on its own, and its reply **replaces** the dataset's reply for that turn. **rationalize** (experimental): the model is shown the dataset's reply and writes reasoning that leads to it |
+| Turn to fill in | The last assistant turn, or a random one. In free mode, the conversation after that turn is dropped |
+| Thinking effort | **Default** turns thinking on and lets the template decide (Qwen4 uses `high`). `low`, `high` and `xhigh` are Qwen4 levels; leave Qwen3.x on Default |
+| Inference server | Ollama (`/api/chat`), or llama-server / vLLM (OpenAI-compatible `/v1`) |
+| API key | Only for servers that require one, such as vLLM with `--api-key` |
+| Samples, Seed | How many samples to draw, and which. Keep the seed when resuming |
+| Parallel requests | Match the server's capacity; see below for Ollama's limit |
+| num_ctx, num_predict | Context size, and the token limit for reasoning plus reply |
+| Retries when cut off | How often to redraw a sample that hit the limit or got stuck in a loop |
+| Min / max reasoning length, Min reply length | Samples outside these limits are not used for reasoning |
+| Output only samples with reasoning | Off: all samples are written, and only some have reasoning. On: the rest are left out |
 
-Two packages are upgraded on top of the image: `transformers==5.27.1` (the image
-ships 5.18.0, but Qwen4's `qwen4_moe` needs 5.26+) and `datasets==5.2.0` (needed
-for the matching `huggingface-hub` 2.x). Drop both pins once the base image ships
-transformers 5.26 or newer.
-
-Nightly images since 2026-09 keep the venv at `/opt/unsloth-venv`; the
-Dockerfile symlinks it to `/opt/venv`, so `docker-compose.yml`, this README and
-old job records can keep using `/opt/venv/bin/python`.
-
-## Unsloth A/B slots: update without rebuilding
-
-The image's own unsloth / unsloth_zoo are the baseline ("映像檔內建"). The
-WebUI's **Unsloth 版本** page can put a newer pair on top of it without touching
-the image:
-
-- **更新至最新版** fetches the latest `main` of
-  [unslothai/unsloth](https://github.com/unslothai/unsloth) and
-  [unslothai/unsloth-zoo](https://github.com/unslothai/unsloth-zoo), always as a
-  pair, and builds them into whichever of slot **A** / **B** is not in use:
-  checkout, apply the managed patches in [patches/](patches/README.md), compile,
-  then `import unsloth` in a fresh process. Only if all of that passes does the
-  slot become active. A failure at any step leaves the active version as it was.
-- Training jobs started afterwards get the active slot through `PYTHONPATH`
-  (and their own compile cache under `work/unsloth_compiled_cache/slot-<A|B>/`).
-  Each job records which slot and commits it ran with.
-- **啟用** switches between 映像檔內建, slot A and slot B, and
-  **退回上一個版本** returns to whatever was active before. Switching is refused
-  while a training job is queued or running.
-- torch, transformers, trl and the rest still come from the image. When a new
-  unsloth needs newer versions of those, the import test rejects the update;
-  that is the point to bump the image digest instead.
-
-Slots, the git caches they are built from and the state file live in
-`webui-data/` (`unsloth_slots/`, `unsloth_sources/`, `unsloth_version.json`).
-The first update clones both repositories (about 750 MB of git history), so it
-needs GitHub access from the container and takes a few minutes; later updates
-only fetch what is new. Jupyter and Unsloth Studio in the `unsloth`
-container always use the image's built-in version.
-
-## Reasoning distillation (推理補完)
-
-Chat datasets that ship only `role`/`content` (no reasoning) teach a thinking
-model to skip its `<think>` phase. The **推理補完** view fixes that: it runs
-`work/rationalize_think.py` against an Ollama server on the host, letting the
-base model think and reply itself under the dataset's own system prompt and
-history, and stores the reasoning as `reasoning_content` on the last assistant
-turn. Qwen's chat template renders it as a real `<think>` block, so the LoRA
-learns to reason in-domain instead of learning to stop.
-
-- Generation is resumable: submitting the same output name again skips finished
-  samples. Output lives in `work/datasets/<name>/` (`generated.jsonl`,
-  `train.jsonl`, `meta.json`, `build_stats.json`).
-- **思考強度** (`--think-level`) picks the reasoning effort: `default` only turns
-  thinking on and lets the chat template decide (Qwen4 uses `high`), while
-  `low` / `high` / `xhigh` request a level explicitly. The levels follow Qwen4;
-  leave Qwen3.x on `default`. With Ollama, `xhigh` only works
-  for models whose Modelfile declares `RENDERER qwen4` / `PARSER qwen4`; the job
-  stops with instructions otherwise. Use a new output name when you change the
-  level, because finished samples are skipped, not regenerated.
-- Generation through a *local* Ollama holds the GPU, so it is mutually
-  exclusive with training jobs; a remote server (RunPod etc.) is not.
-  Building `train.jsonl` can run while generation is still going.
-- "組出 train.jsonl" applies the length thresholds and writes the training set;
-  "用它建立訓練" pre-fills the training form (messages format, empty `<think>`
-  blocks masked from the loss).
-- The container reaches the host's Ollama via `host.docker.internal`
-  (`extra_hosts` + `APP_OLLAMA_URL` in `docker-compose.yml`); override the URL in
-  the form if Ollama runs elsewhere.
+- **Use a new output name when you change the thinking effort.** Finished samples are
+  skipped, not regenerated, so the levels would be mixed.
+- With Ollama, `xhigh` works only for models whose Modelfile declares
+  `RENDERER qwen4` and `PARSER qwen4`. Otherwise the job stops with instructions.
+- Generation on a server on this machine or the local network cannot run at the same
+  time as training. A remote server can.
+- The container reaches Ollama on the host through `host.docker.internal`. Change the
+  default with `APP_OLLAMA_URL` in `docker-compose.yml`, or the URL in the form.
 
 ### Parallel generation with llama-server
 
-Ollama serves the `qwen35` / `qwen35moe` architectures (Qwen3.5, 3.6, 3.8) one
-request at a time: `server/sched.go` blocklists them and ignores
-`OLLAMA_NUM_PARALLEL` (see ollama/ollama#14510, fix pending in #17144). For
-batched generation run llama.cpp's `llama-server` on the same GGUF instead and
-pick **llama-server / vLLM (OpenAI-compatible /v1)** as the 推理伺服器 in the
-form (`--api openai` on the CLI). The script then streams
-`/v1/chat/completions` and reads `delta.reasoning_content`; llama-server needs
-`--jinja` (reasoning is split by `--reasoning-format auto`, the default).
+Ollama serves the `qwen35` / `qwen35moe` architectures (Qwen3.5, 3.6, 3.8) one request
+at a time: `server/sched.go` blocklists them and ignores `OLLAMA_NUM_PARALLEL` (see
+ollama/ollama#14510; fix pending in #17144). To generate in parallel, run llama.cpp's
+`llama-server` on the same GGUF and choose **llama-server / vLLM** as the inference
+server (`--api openai` on the command line). llama-server needs `--jinja`; reasoning
+is separated by `--reasoning-format auto`, the default.
 
-Ollama keeps the model as a plain GGUF under `$OLLAMA_MODELS/blobs/`, so no
-re-download is needed. On a pod that already has the model pulled:
+Ollama stores the model as a plain GGUF under `$OLLAMA_MODELS/blobs/`, so it does not
+need to be downloaded again. On a machine that already has the model:
 
 ```bash
 GGUF=/workspace/ollama/blobs/$(ls -S /workspace/ollama/blobs | head -1)   # largest blob = the Q6_K model
@@ -264,49 +348,253 @@ llama-server -m "$GGUF" --host 0.0.0.0 --port 11434 -a qwen3.8-27b-heretic \
   -ngl 99 -np 12 -c 196608 -fa on -ctk q8_0 -ctv q8_0 --jinja --reasoning-format auto
 ```
 
-`-np` is the number of slots (set the form's 並行請求 to the same value) and
-`-c` is the total context shared by all slots (12 × 16384 here; check the
-`n_ctx_seq` line in the log). The official CUDA image
-`ghcr.io/ggml-org/llama.cpp:server-cuda` runs the same command with
-`/app/llama-server` as its entrypoint. Q6_K weights (≈22 GB) plus a q8_0 KV
-cache for 12 × 16k tokens fit a 48 GB card; a 96 GB card takes `-np 20`.
+`-np` is the number of slots; set **Parallel requests** to the same value. `-c` is the
+total context shared by all slots (12 × 16,384 here; check the `n_ctx_seq` line in the
+log). The official CUDA image `ghcr.io/ggml-org/llama.cpp:server-cuda` runs the same
+command with `/app/llama-server` as its entrypoint. Q6_K weights (about 22 GB) plus a
+q8_0 KV cache for 12 × 16k tokens fit a 48 GB card; a 96 GB card takes `-np 20`.
 
-### Scene → A1111 tags (blind captions)
+### On the command line
 
-`work/prepare_blind_captions.py` turns
+`work/rationalize_think.py` does the same work without the WebUI:
+
+```bash
+python work/rationalize_think.py --out work/datasets/my-set generate --samples 4000 --parallel 4
+python work/rationalize_think.py --out work/datasets/my-set build --only-with-think
+```
+
+Set the inference server with `--ollama <URL>` (default `http://localhost:11434`). The
+script also has a few options that the form does not: `--timeout`, `--outage-wait` and
+`--max-outages` control how long to wait for a slow or unreachable server, and
+`--report-every` sets the progress interval. The API key can be passed in the
+`THINK_API_KEY` environment variable.
+
+## Unsloth A/B slots: update without rebuilding
+
+The **Unsloth version** page can install a newer unsloth + unsloth_zoo on top of the
+Docker image. There are three versions to choose from: the one built into the image,
+**Slot A** and **Slot B**.
+
+| Action | What it does |
+|---|---|
+| **Check for updates** | Compares the version in use with the latest upstream `main` |
+| **Update to latest** | Builds the newest pair into the slot that is not in use, tests it, then activates it |
+| **Activate** | Switches to the image version, Slot A or Slot B |
+| **Roll back** | Returns to the version that was active before |
+
+- An update fetches `main` of
+  [unslothai/unsloth](https://github.com/unslothai/unsloth) and
+  [unslothai/unsloth-zoo](https://github.com/unslothai/unsloth-zoo), always as a
+  pair. It checks them out, applies the managed patches, compiles the code and runs
+  `import unsloth` in a fresh process. If any step fails, the active version stays as
+  it was.
+- A switch takes effect with the next training job. Updating and switching are refused
+  while a training job is queued or running.
+- Only unsloth and unsloth_zoo change. torch, transformers, trl and the rest come from
+  the image. If a new Unsloth needs newer versions of those, the import test rejects
+  the update, and it is time to change the [base image](#base-image).
+- The first update clones both repositories (about 750 MB of git history), so it needs
+  access to GitHub and takes a few minutes. Later updates fetch only what is new.
+- JupyterLab and Unsloth Studio always use the image's version.
+
+Each slot has its own compile cache in
+`work/unsloth_compiled_cache/slot-<A|B>/`. The slots, git caches and state are in
+`webui-data/` (`unsloth_slots/`, `unsloth_sources/`, `unsloth_version.json`).
+
+**Managed patches**: `.patch` files in `patches/unsloth/` and `patches/unsloth_zoo/`
+are applied on every update, so local fixes survive. Patches already merged upstream
+are skipped and marked as such. See [patches/README.md](patches/README.md).
+
+## Command-line scripts
+
+Run them in the `unsloth` container, for example
+`docker compose exec unsloth python /workspace/work/check_env.py`. The training
+scripts and `test_chat.py` need a free GPU and have their model and paths set at the
+top of the file.
+
+| Script | Purpose |
+|---|---|
+| `check_env.py` | Checks the GPU, CUDA, Unsloth, bitsandbytes and triton |
+| `train_qwen_lora.py` | 100-step QLoRA smoke test with Qwen3.5-9B |
+| `train_gemma_lora.py` | 100-step QLoRA smoke test with Gemma 4 12B |
+| `train_qwen_toolcall_lora.py` | Tool-calling example using `NousResearch/hermes-function-calling-v1` |
+| `test_chat.py` | Chat with a trained adapter in the terminal; set `ADAPTER` first |
+| `rationalize_think.py` | [Reasoning distillation](#on-the-command-line) |
+| `prepare_danbooru_tags.py` | Builds a tag-completion dataset |
+| `prepare_blind_captions.py` | Builds a scene-to-tags dataset (**unfinished**) |
+| `webui_runner.py` | The training runner used by the WebUI; takes a job's `config.json`, and `--validate-only` checks it without training |
+
+### Danbooru tag completion
+
+`prepare_danbooru_tags.py` turns the metadata of `nyanko-devs/danbooru2026` into
+prompt/completion pairs: given the rating, copyright, character and some general tags,
+the model completes the rest. No images are downloaded, but the metadata file is
+4.1 GB.
+
+```bash
+docker compose exec unsloth python /workspace/work/prepare_danbooru_tags.py \
+  --max-samples 500000 --min-score 5 --ratings g,s
+```
+
+The output goes to `work/datasets/danbooru-tags/`. Train it with the
+**Prompt + completion** format. Other options: `--parquet` (use a local file),
+`--output`, `--min-general`, `--max-general` and `--seed`.
+
+### Scene to A1111 tags (blind captions)
+
+`prepare_blind_captions.py` turns
 [dartags/danbooru-2408-blind-captions](https://huggingface.co/datasets/dartags/danbooru-2408-blind-captions)
-(Japanese one-sentence scene summaries paired with Danbooru tags, MIT, ratings
-g/s/q/e) into a messages-format `train.jsonl` for teaching the model precise
-A1111 prompt tags. Targets use `summary_tags` (only tags the text supports),
-tags are written A1111-style (spaces, escaped parentheses, optional leading
-`nsfw`), and `--mix` shuffles in another messages dataset (e.g. the roleplay set)
-so one LoRA learns both.
-Train it with `empty_think: mask`; the tag samples carry no reasoning and must
-not teach the model to skip thinking.
+(one-sentence Japanese scene summaries paired with Danbooru tags, MIT) into a
+messages-format `train.jsonl` that teaches a model to write A1111 prompt tags. Only
+tags supported by the text are used. `--mix` shuffles in another messages dataset, so
+that one LoRA learns both. Train it with empty think blocks masked, because these
+samples have no reasoning.
 
-> **Unfinished**: the filter that drops posts with underage tags/words is not
+> **Unfinished**: the filter that drops posts with underage tags or words is not
 > implemented yet, and `--ratings`, `--min-chars`, `--min-tags`, `--max-tags` and
-> `--block-tags` are parsed but ignored. Two tests in
-> `tests/test_prepare_blind_captions.py` fail for this reason. Do not build
-> datasets that include q/e ratings with it until the filter is in place.
+> `--block-tags` are accepted but ignored. Two tests in
+> `tests/test_prepare_blind_captions.py` fail for this reason. Do not build datasets
+> that include q/e ratings with it until the filter is in place.
 
 ```bash
 python work/prepare_blind_captions.py --shards 3 --max-samples 40000 --r18-ratio 0 \
-  --mix /workspace/work/datasets/aratako-rp-think1/train.jsonl
+  --mix /workspace/work/datasets/<name>/train.jsonl
 ```
 
-## Notes
+## HTTP API
 
-- Model caches live in a docker volume named `hf-cache`; rebuilding containers
-  does not re-download models.
-- `ipc: host` is required — without it, multi-worker DataLoaders fail due to
-  insufficient shared memory.
-- `work/unsloth_compiled_cache/`, `work/outputs/`, `webui-data/`, and `.env`
-  are excluded from version control (see `.gitignore`).
+Everything in the WebUI is available over HTTP. Interactive documentation is at
+<http://localhost:6003/api/docs>. Error messages are in Traditional Chinese; the WebUI
+translates them in the browser.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/health`, `GET /api/system` | Service state; GPU, disk and package versions |
+| `GET /api/jobs`, `POST /api/jobs` | List jobs; create a training job |
+| `GET /api/jobs/{id}`, `GET /api/jobs/{id}/log?offset=` | One job; its log from a byte offset |
+| `POST /api/jobs/{id}/cancel`, `POST /api/jobs/{id}/retry` | Cancel; retry from the last checkpoint |
+| `GET /api/adapters` | List finished adapters |
+| `POST /api/think/generate`, `POST /api/think/build` | Generate reasoning; build `train.jsonl` |
+| `GET /api/think/jobs`, `GET /api/think/jobs/{id}`, `GET /api/think/jobs/{id}/log` | Reasoning jobs and logs |
+| `POST /api/think/jobs/{id}/cancel` | Cancel a reasoning job |
+| `GET /api/think/datasets`, `GET /api/think/ollama` | Generated datasets; models on an inference server |
+| `GET /api/unsloth/version?check_remote=` | Unsloth versions, optionally checking upstream |
+| `POST /api/unsloth/version/update`, `/activate`, `/rollback` | Manage slots; the body needs `"confirmation"` set to `UPDATE`, `ACTIVATE` or `ROLLBACK`, and `activate` also needs `"slot"` (`image`, `A` or `B`) |
+
+```bash
+curl -X POST http://localhost:6003/api/jobs -H 'Content-Type: application/json' \
+  -d '{"model": "unsloth/Qwen3.5-9B", "dataset": "mlabonne/FineTome-100k", "dataset_format": "sharegpt", "output_name": "api-test", "max_steps": 100}'
+```
+
+## Environment internals
+
+### Directory layout
+
+```
+llm_lora_train/
+├── Dockerfile             # Official unsloth/unsloth image (pinned by digest) + WebUI dependencies
+├── docker-compose.yml     # GPU (Docker native CDI), ports, volumes
+├── .env.example           # Environment variable template (copy to .env)
+├── DESIGN.md              # WebUI design system
+├── patches/               # Managed patches for the Unsloth A/B slots
+├── webui/                 # FastAPI backend
+│   └── static/            # Vanilla JS frontend; i18n/ holds the language files
+├── tests/                 # pytest suite
+├── webui-data/            # Jobs, logs, HF token, Unsloth slots (created at runtime)
+└── work/                  # Mounted at /workspace/work
+    ├── *.py               # Training runner and command-line scripts
+    ├── patches/           # Compile-cache repair (see below)
+    ├── models/            # Local models (not in version control)
+    ├── datasets/          # Generated datasets (not in version control)
+    └── outputs/           # Checkpoints and adapters (not in version control)
+```
+
+Downloaded Hugging Face models are kept in the Docker volume `hf-cache`, so rebuilding
+the containers does not download them again.
+
+### WebUI environment variables
+
+Set in `docker-compose.yml`; the defaults there normally do not need changing.
+
+| Variable | Purpose |
+|---|---|
+| `HF_TOKEN` | Hugging Face token used when none was saved in the WebUI |
+| `APP_OLLAMA_URL` | Default inference server for reasoning distillation |
+| `APP_DATA_DIR`, `APP_OUTPUT_DIR`, `APP_WORK_DIR` | Locations of WebUI data, training output and the work directory |
+| `APP_TRAIN_RUNNER`, `APP_THINK_SCRIPT` | Training runner and reasoning script |
+| `APP_UNSLOTH_PATCH_DIR` | Managed patches |
+
+### Base image
+
+The training stack (unsloth, unsloth_zoo, transformers, trl, torch) comes from the
+official `unsloth/unsloth` image, pinned **by digest** in the `Dockerfile`
+(`ARG UNSLOTH_IMAGE`), so a build never changes it silently. To move to a newer image,
+look up its digest (`docker buildx imagetools inspect unsloth/unsloth:<tag>`), update
+the ARG, rebuild, and run a 100-step smoke job. The build prints the resolved versions.
+
+Two packages are upgraded on top of it: `transformers==5.27.1` (the image ships
+5.18.0, but Qwen4's `qwen4_moe` needs 5.26+) and `datasets==5.2.0` (needed for the
+matching `huggingface-hub` 2.x). Remove both pins once the base image ships
+transformers 5.26 or newer.
+
+Nightly images since 2026-09 keep the virtual environment at `/opt/unsloth-venv`. The
+Dockerfile links it to `/opt/venv`, so `/opt/venv/bin/python` always works.
+
+### GPU access through CDI
+
+The compose file uses Docker's native CDI support (`driver: cdi`,
+`nvidia.com/gpu=all`) instead of `gpus: all`. The legacy NVIDIA runtime hook changes
+device permissions behind systemd's back, so a `systemctl daemon-reload` on the host
+can take the GPU away from a running container; training then fails with
+`Can't initialize NVML`. With CDI the permissions are part of the container's OCI
+spec, which avoids the problem. The setting affects only this project.
+
+`ipc: host` is required: without it, DataLoaders with several workers run out of
+shared memory.
+
+### Compile-cache repair (`work/patches`)
+
+unsloth_zoo generates `work/unsloth_compiled_cache/` from the source of transformers
+modules. The `@force_accelerate_hooks` decorator in transformers 5.14 lacks
+`functools.wraps`, so the code generated for Qwen3.5/3.6 (the GatedDeltaNet layer)
+crashes with `NameError: name 'args' is not defined`.
+
+The runner prevents this at every training start: it repairs broken files already in
+the cache, or deletes them so that they are generated again, and it restores the
+original functions so that new files are correct. No manual steps are needed after an
+upgrade. When the log no longer shows the line 「Unsloth 快取修補」 after an upgrade,
+upstream has fixed the bug and this workaround can be removed. See
+[work/patches/README.md](work/patches/README.md) (in Chinese).
+
+## Development
+
+```bash
+docker compose run --rm --no-deps --entrypoint /opt/venv/bin/pytest webui -q /workspace/tests
+node --check webui/static/app.js && node --check webui/static/i18n.js
+```
+
+Two tests in `test_prepare_blind_captions.py` are expected to fail until that script is
+finished.
+
+Files under `webui/static/` are served directly, so a page reload is enough to see
+changes. Changes to the Python backend need a restart of the `webui` service, **which
+ends a running training job**.
+
+### Translations
+
+The Traditional Chinese text in the source is the key, and each file in
+`webui/static/i18n/` maps it to one language: `ui` for interface text and `server` for
+backend messages. A missing entry is shown in Traditional Chinese.
+
+- **After changing or adding interface text**, update every language file.
+  `tests/test_i18n.py` fails if an entry is missing or no longer used, or if a
+  placeholder such as `{name}` was lost.
+- **To add a language**, add it to `LANGUAGES` in `webui/static/i18n.js` and in
+  `tests/test_i18n.py`, then create `webui/static/i18n/<code>.json` with the same
+  entries.
 
 ## License
 
-This project is licensed under the
-[GNU Affero General Public License v3.0](LICENSE) or later. Unsloth and
-unsloth_zoo are separate upstream projects under their own licenses; this
-repository does not include their source.
+This project is licensed under the [GNU Affero General Public License v3.0](LICENSE)
+or later. Unsloth and unsloth_zoo are separate upstream projects under their own
+licenses; this repository does not include their source.
