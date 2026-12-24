@@ -25,6 +25,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from webui.dataset_manager import DatasetManager, dataset_router
 from webui.unsloth_version import UnslothVersionManager
 
 
@@ -891,6 +892,8 @@ think_manager = ThinkJobManager()
 
 
 app = FastAPI(title="LoRA Forge WebUI", version="1.0.0", docs_url="/api/docs")
+dataset_manager = DatasetManager(DATASETS_DIR, DATA_DIR / "dataset_jobs", hf_token_store.get)
+app.include_router(dataset_router(dataset_manager))
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 

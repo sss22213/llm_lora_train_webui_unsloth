@@ -138,6 +138,12 @@ function showView(name) {
   $("#sidebar").classList.remove("open");
   if (name === "jobs") loadJobs();
   if (name === "adapters") loadAdapters();
+  if (name === "datasets") {
+    if (location.hash !== "#datasets") history.replaceState(null, "", "#datasets");
+    datasetPage.refresh();
+  } else if (location.hash === "#datasets") {
+    history.replaceState(null, "", location.pathname + location.search);
+  }
   if (name === "think") { loadThinkJobs(); loadThinkDatasets(); }
   // 操作進行中不重新讀取，避免較舊的狀態蓋掉操作結果
   if (name === "versions") { if (state.unslothBusy) renderUnslothVersion(); else loadUnslothVersion(); }
@@ -1064,6 +1070,7 @@ function renderLanguageOptions() {
 
 // 由程式產生的內容從現有的 state 重畫，不重新讀取，也不動表單裡填的值
 function renderAll() {
+  datasetPage.render();
   updateDatasetFields();
   updateSummary();
   if (state.system) renderSystem();
@@ -1089,6 +1096,7 @@ async function changeLanguage(language) {
 }
 
 function bindEvents() {
+  datasetPage.bind();
   $("#languageSelect").addEventListener("change", (event) => changeLanguage(event.target.value));
   $$(".nav-item").forEach((button) => button.addEventListener("click", () => showView(button.dataset.view)));
   $$("[data-preset]").forEach((button) => button.addEventListener("click", () => applyPreset(button.dataset.preset)));
@@ -1128,6 +1136,8 @@ async function initialize() {
   $("#languageSelect").value = i18n.language;
   updateDatasetFields();
   updateSummary();
+  datasetPage.render();
+  if (location.hash === "#datasets") showView("datasets");
   // 版本狀態只讀本機資料；先載入讓側欄顯示下一個任務實際使用的 Unsloth
   await Promise.all([loadHealth(), loadSystem(), loadJobs(), loadAdapters(), loadUnslothVersion({ quiet: true })]);
   setInterval(async () => { await Promise.all([loadHealth(), loadSystem()]); }, 8000);

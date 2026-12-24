@@ -34,7 +34,9 @@ class TextCollector(HTMLParser):
 def ui_sources() -> set[str]:
     collector = TextCollector()
     collector.feed((STATIC / "index.html").read_text(encoding="utf-8"))
-    script = re.sub(r"(?m)(^|\s)//.*$", "", (STATIC / "app.js").read_text(encoding="utf-8"))
+    script = re.sub(r"(?m)(^|\s)//.*$", "", "\n".join(
+        (STATIC / name).read_text(encoding="utf-8") for name in ("app.js", "datasets.js")
+    ))
     literals = {json.loads(match) for match in re.findall(r'"(?:[^"\\\n]|\\.)*"', script)}
     return {text for text in collector.found | literals if CJK.search(text)}
 
@@ -60,13 +62,13 @@ def branches(node) -> list:
 def server_sources() -> set[str]:
     """後端會顯示在畫面上的訊息：raise 的內容、detail= / message=，以及寫進 error 的字串。"""
     found: set[str] = set()
-    for name in ("main.py", "unsloth_version.py"):
+    for name in ("main.py", "unsloth_version.py", "dataset_io.py", "dataset_manager.py"):
         for node in ast.walk(ast.parse((ROOT / "webui" / name).read_text(encoding="utf-8"))):
             values = []
             if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
                 values = [*node.exc.args, *(keyword.value for keyword in node.exc.keywords)]
             elif isinstance(node, ast.Call):
-                values = [keyword.value for keyword in node.keywords if keyword.arg in ("detail", "message", "label")]
+                values = [keyword.value for keyword in node.keywords if keyword.arg in ("detail", "message", "label", "error")]
             elif isinstance(node, ast.Assign):
                 target = node.targets[0]
                 label = getattr(target, "attr", None) or getattr(target, "id", None)

@@ -169,6 +169,46 @@ Scans `work/outputs/` for finished PEFT adapters and shows the base model, rank,
 and completion time. The path can be copied with one click; it is the path inside the
 container.
 
+### Datasets
+
+Open [Datasets](http://localhost:6003/#datasets). Download, conversion and training
+are independent. Conversion can clean up output tags without changing the source files.
+
+1. **Choose files.** Put UTF-8 JSONL, gzipped JSONL, CSV or Parquet files in
+   `work/datasets/` and refresh. Search paths and select shards with the same schema.
+   To download source files, enter a dataset ID and revision (default `main`) on
+   the Hugging Face tab and select shards. Downloads preserve subfolders, use the
+   listed commit and reuse the WebUI token or `HF_TOKEN`.
+2. **Review the mapping.** The first five rows supply the initial suggestions.
+   Map Q&A, instruction plus input, one sample per language, OpenAI messages
+   and tools, ShareGPT, prompt/completion or plain text. Templates save the
+   mapping, system prompt and split settings in the current browser.
+3. **Compare the preview.** In Q&A and language expansion modes, select one or
+   more outputs. The converter joins them in selection order using the separator.
+   Uncheck and recheck a column to move it to the end. For Muse, each nonempty
+   `summary_ja` or `summary_en` produces a conversation with the same merged
+   `character → copyright → summary_tags` answer. Character and franchise tags
+   are copied directly without checking the description. Deselect either as needed.
+   - **A1111 tag format** replaces underscores with spaces and escapes parentheses in tag arrays.
+   - **Remove empty tags** trims whitespace and discards blank and null tags.
+     Rows with no remaining output are skipped and counted in the job details.
+   - **Remove duplicate tags** keeps the first occurrence of each tag across the
+     selected outputs within a row. Matching is case-sensitive after formatting
+     and optional trimming. The options work independently. Existing single-column
+     templates keep their original behavior.
+4. **Export** to a new `work/datasets/<name>/train.jsonl`. Validation defaults to
+   0%. To reserve validation samples, choose a grouping column such as `id`.
+   A stable hash assigns groups before language expansion. The percentage is
+   approximate. Groups assigned to validation go to `validation.jsonl`.
+5. **Load the result into the training form.** This sets the directory, format,
+   split (`train`) and sample limit (0). Review the model and training settings
+   before starting a run. The validation file is available for separate evaluation.
+
+One dataset job runs at a time in the background. Progress, counts, cancellation
+and errors appear below the preview. For a mapping error, check the indicated
+file and record, then export again. Failed or cancelled jobs discard partial files.
+Existing output folders are never overwritten.
+
 ### Reasoning distillation page
 
 Generates missing reasoning for a dataset and builds a training file from it. See
@@ -186,7 +226,7 @@ Updates, switches and rolls back Unsloth. See
 | Setting | Meaning |
 |---|---|
 | Source model | A Hugging Face model ID, or a path inside the container such as `/workspace/work/models/<name>`. It must be safetensors; a GGUF cannot be trained |
-| Model loader | **Auto-detect** treats names containing `gemma-4` or `-vl` as multimodal and everything else as text. Choose manually if the name is misleading |
+| Model loader | **Auto-detect** recognizes Muse Glimmer by architecture and loads the full model as multimodal. Other names containing `gemma-4` or `-vl` also use the multimodal loader. The rest use the text loader. |
 | Output name | Letters, digits, `.`, `_` and `-`. A short job ID is appended |
 | HF Hub Token | Optional; saved for later jobs |
 | Load in 4-bit (QLoRA) | Greatly reduces the VRAM the model needs. Turn it off for 16-bit LoRA |
@@ -442,6 +482,9 @@ The output goes to `work/datasets/danbooru-tags/`. Train it with the
 
 ### Scene to A1111 tags (blind captions)
 
+For Muse Glimmer 1.5, see the [multilingual conversion guide (Traditional Chinese)](docs/muse-a1111.md).
+The runner uses the native chat template's assistant mask. Tag-only answers can omit reasoning.
+
 `prepare_blind_captions.py` turns
 [dartags/danbooru-2408-blind-captions](https://huggingface.co/datasets/dartags/danbooru-2408-blind-captions)
 (one-sentence Japanese scene summaries paired with Danbooru tags, MIT) into a
@@ -474,6 +517,10 @@ translates them in the browser.
 | `GET /api/jobs/{id}`, `GET /api/jobs/{id}/log?offset=` | One job; its log from a byte offset |
 | `POST /api/jobs/{id}/cancel`, `POST /api/jobs/{id}/retry` | Cancel; retry from the last checkpoint |
 | `GET /api/adapters` | List finished adapters |
+| `GET /api/datasets/files`, `POST /api/datasets/hub` | List local or Hugging Face data files |
+| `POST /api/datasets/preview` | Preview source and mapped samples |
+| `POST /api/datasets/download`, `POST /api/datasets/convert` | Download shards or export a training dataset |
+| `GET /api/datasets/jobs`, `POST /api/datasets/jobs/{id}/cancel` | List or cancel dataset jobs |
 | `POST /api/think/generate`, `POST /api/think/build` | Generate reasoning; build `train.jsonl` |
 | `GET /api/think/jobs`, `GET /api/think/jobs/{id}`, `GET /api/think/jobs/{id}/log` | Reasoning jobs and logs |
 | `POST /api/think/jobs/{id}/cancel` | Cancel a reasoning job |

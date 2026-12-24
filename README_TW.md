@@ -160,6 +160,35 @@ batch、訓練長度與精度，方便送出前確認。各選項的說明見[�
 掃描 `work/outputs/` 裡已完成的 PEFT adapter，顯示底模、rank、大小與完成時間。路徑可
 一鍵複製，複製到的是容器內的路徑。
 
+### 資料集管理
+
+開啟[資料集管理](http://localhost:6003/#datasets)。下載、轉換與訓練分開執行，轉換時可整理輸出標籤，原始檔案保持不變。
+
+1. **選擇來源**。將處理好的 UTF-8 JSONL、JSONL.GZ、CSV 或 Parquet 檔放進
+   `work/datasets/` 後按「重新整理」。可以搜尋路徑並勾選多個分片。要下載原始檔時，
+   在 Hugging Face 分頁輸入資料集 ID 和版本（預設 `main`），列出並勾選分片。
+   下載會固定清單對應的 commit，保留子目錄，沿用 WebUI 的 HF Token 或 `HF_TOKEN`。
+2. **檢查欄位映射**。頁面根據前五筆資料建議欄位，可自行改成問答、指令加輸入、
+   多語言展開、OpenAI messages 與 tools、ShareGPT、prompt/completion 或純文字。
+   範本只存在目前瀏覽器，保存映射、提示詞及切分設定。請選結構一致的分片。
+3. **比對預覽**。問答及多語言展開模式可勾選多個輸出欄位，依勾選順序用指定分隔符合併。
+   取消後重新勾選會把欄位移到最後。以 Muse 為例，每個有內容的 `summary_ja`、`summary_en`
+   各產生一筆對話，共用 `character → copyright → summary_tags` 合併後的回答。
+   角色及作品標籤直接來自原始欄位，系統不核對描述。不需要時可取消勾選。
+   - **A1111 標籤格式**適用於字串陣列，將底線改為空格並跳脫括號。
+   - **移除空標籤**會去掉首尾空白、空字串及空值。輸出全空時略過整筆，並在任務中顯示略過的筆數。
+   - **標籤去重**在上述處理後比對同一筆資料的全部輸出標籤，保留首次出現的位置，區分大小寫。
+     各項設定可獨立切換。舊的單欄範本保留原設定。
+4. **匯出**。填入新目錄名稱，結果寫入 `work/datasets/<名稱>/train.jsonl`。
+   驗證集比例預設為 0。開啟時須選分組欄位（如 `id`），按穩定雜湊分組後再展開語言。
+   實際比例為近似值，有分到驗證樣本時會產生 `validation.jsonl`。
+5. **用它建立訓練**。成功後可把目錄、格式與 `train` split 帶到訓練表單，最多樣本設為 0。
+   請另外確認底模、訓練參數並手動啟動。驗證集只供另行評估。
+
+下載與轉換一次執行一個背景任務。進度、樣本統計、失敗原因和取消按鈕在頁面下方。
+讀取或映射失敗時，請按檔名與資料序號檢查來源檔，修正後重新匯出。
+失敗或取消不會發布部分結果，已存在的輸出目錄也不會被覆寫。
+
 ### 推理補完頁
 
 替資料集產生缺少的推理，並組成訓練檔。見[推理補完](#推理補完)。
@@ -176,7 +205,7 @@ batch、訓練長度與精度，方便送出前確認。各選項的說明見[�
 | 設定 | 說明 |
 |---|---|
 | 來源模型 | Hugging Face model ID，或容器內的路徑，例如 `/workspace/work/models/<名稱>`。必須是 safetensors，GGUF 不能訓練 |
-| 模型載入器 | **自動偵測**會把名稱含 `gemma-4` 或 `-vl` 的當成多模態模型，其餘當成文字模型。名稱容易誤判時請手動選擇 |
+| 模型載入器 | **自動偵測**會依架構辨識 Muse Glimmer，完整模型採多模態載入。其他名稱含 `gemma-4` 或 `-vl` 的也採多模態載入，其餘採文字載入 |
 | 輸出名稱 | 可用英文字母、數字、`.`、`_`、`-`，後面會加上任務短 ID |
 | HF Hub Token | 選填，會保存給之後的任務使用 |
 | 4-bit QLoRA 載入 | 大幅減少載入模型所需的 VRAM。關閉後就是 16-bit LoRA |
@@ -408,6 +437,8 @@ docker compose exec unsloth python /workspace/work/prepare_danbooru_tags.py \
 
 ### 場面描述 → A1111 標籤（blind captions）
 
+使用 Muse Glimmer 1.5 搭配已清洗的多語資料時，請看[多語場景描述轉換說明](docs/muse-a1111.md)。原生模板會標記 assistant 回合，無須補齊推理或設定空 think 遮罩。
+
 `prepare_blind_captions.py` 把
 [dartags/danbooru-2408-blind-captions](https://huggingface.co/datasets/dartags/danbooru-2408-blind-captions)
 （一句日文場面描述配上 Danbooru 標籤，MIT 授權）轉成 messages 格式的 `train.jsonl`，用來
@@ -436,6 +467,10 @@ WebUI 的所有功能都能透過 HTTP 使用，互動式文件在 <http://local
 | `GET /api/jobs/{id}`、`GET /api/jobs/{id}/log?offset=` | 單一任務；從指定的位元組位置讀取日誌 |
 | `POST /api/jobs/{id}/cancel`、`POST /api/jobs/{id}/retry` | 取消；從最後的 checkpoint 重試 |
 | `GET /api/adapters` | 列出完成的 adapter |
+| `GET /api/datasets/files`、`POST /api/datasets/hub` | 列出本機或 Hugging Face 資料檔 |
+| `POST /api/datasets/preview` | 預覽原始資料與轉換結果 |
+| `POST /api/datasets/download`、`POST /api/datasets/convert` | 下載指定分片或匯出訓練集 |
+| `GET /api/datasets/jobs`、`POST /api/datasets/jobs/{id}/cancel` | 查詢進度或取消資料集任務 |
 | `POST /api/think/generate`、`POST /api/think/build` | 產生推理；組出 `train.jsonl` |
 | `GET /api/think/jobs`、`GET /api/think/jobs/{id}`、`GET /api/think/jobs/{id}/log` | 推理補完的任務與日誌 |
 | `POST /api/think/jobs/{id}/cancel` | 取消推理補完任務 |

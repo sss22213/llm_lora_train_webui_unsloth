@@ -89,6 +89,56 @@ def text_tokenizer_of(tokenizer):
     return getattr(tokenizer, "tokenizer", tokenizer)
 
 
+def resolve_model_family(model_name: str, requested: str, model_type: str) -> tuple[str, bool]:
+    """載入器和對話格式分開判斷。改名的 Muse 仍以 config.model_type 為準。"""
+    name = model_name.lower()
+    muse = model_type in ("muse_glimmer", "muse_glimmer_text")
+    if not model_type:
+        muse = "muse-glimmer" in name.replace("_", "-")
+    if requested != "auto":
+        return requested, muse
+    if muse:
+        return ("language" if model_type == "muse_glimmer_text" else "multimodal"), True
+    return ("multimodal" if "gemma-4" in name or "-vl" in name else "language"), False
+
+
+def parse_tool_arguments(messages) -> None:
+    """將剛讀取的 OpenAI tool call 參數轉成模板可迭代的物件。"""
+    for message in messages:
+        for tool_call in message.get("tool_calls") or ():
+            function = tool_call.get("function") or {}
+            if isinstance(function.get("arguments"), str):
+                try:
+                    function["arguments"] = json.loads(function["arguments"])
+                except json.JSONDecodeError:
+                    pass
+
+
+def encode_muse_chat(tokenizer, messages, *, assistant_only: bool, **kwargs) -> dict:
+    # Muse 的 {% generation %} 涵蓋 to=self、to=user 和工具呼叫，排除工具回傳。
+    # 直接用內層 tokenizer 的一維結果，避免再編碼時重複加 BOS 或在 eot 後加 EOS。
+    encoded = tokenizer.apply_chat_template(
+        messages,
+        tokenize=True,
+        add_generation_prompt=False,
+        return_dict=True,
+        return_assistant_tokens_mask=assistant_only,
+        **kwargs,
+    )
+    ids = encoded["input_ids"]
+    if not ids or isinstance(ids[0], (list, tuple)):
+        raise ValueError("Muse 需要非空的一維 input_ids，請確認使用純文字 tokenizer")
+    if not assistant_only:
+        return {"input_ids": ids, "labels": ids}
+    mask = encoded.get("assistant_masks")
+    if mask is None or len(mask) != len(ids) or not any(mask):
+        raise ValueError(
+            "Muse 找不到有效的 assistant 遮罩，請檢查樣本的 assistant 回合"
+            "及 chat_template.jinja 是否包含 {% generation %}"
+        )
+    return {"input_ids": ids, "labels": [token if train else -100 for token, train in zip(ids, mask)]}
+
+
 # Qwen4 的 repo 根目錄是 tiktoken 版 tokenizer（切詞與對話編碼都在 remote code）。
 # 不開 trust_remote_code 時 transformers 會用通用規則轉換它：沒有 chat template，
 # 「❤️」、全形數字等的切詞也和官方不同。tokenizer-compat/ 是 Qwen 附的標準格式，
@@ -164,11 +214,6 @@ def main(config: dict) -> None:
     )
 
     model_name = config["model"]
-    model_family = config.get("model_family", "auto")
-    if model_family == "auto":
-        lowered = model_name.lower()
-        model_family = "multimodal" if "gemma-4" in lowered or "-vl" in lowered else "language"
-    model_class = FastModel if model_family == "multimodal" else FastLanguageModel
 
     def restore_decorated_forwards(modeling_module) -> None:
         # transformers 5.14 用 force_accelerate_hooks 包住部分 forward（如
@@ -192,6 +237,7 @@ def main(config: dict) -> None:
     max_seq_length = int(config["max_seq_length"])
     # 依架構（config.model_type）判斷，不能比對模型名稱：像
     # ThinkingCap-Qwen3.6-27B 名稱裡沒有 qwen3.5，底層卻是 qwen3_5 架構。
+    model_type = ""
     try:
         from transformers import AutoConfig
 
@@ -203,6 +249,10 @@ def main(config: dict) -> None:
         )
     except Exception:  # trust_remote_code 等非內建架構沒有對應 modeling 模組
         pass
+    model_family, is_muse = resolve_model_family(
+        model_name, config.get("model_family", "auto"), model_type
+    )
+    model_class = FastModel if model_family == "multimodal" else FastLanguageModel
     event(f"載入模型 {model_name}（{model_family}, max_seq_length={max_seq_length}）")
     tokenizer_kwargs = {}
     compat_dir = compat_tokenizer_dir(model_name) if model_family == "language" else None
@@ -306,22 +356,45 @@ def main(config: dict) -> None:
 
     dataset_format = config["dataset_format"]
     prompt_completion = False
-    response_markers: tuple[str, str] | None = None
+    chat_formats = ("sharegpt", "messages", "messages_json")
+    assistant_only = config.get("assistant_only_loss", True)
+    chat_tokenizer = text_tokenizer if is_muse else tokenizer
+    template_kwargs = {}
+    if is_muse and dataset_format in (*chat_formats, "fable_trace"):
+        # Muse 1.5 預設 xhigh。短標籤任務用 low，保留資料裡已有的 reasoning_content。
+        effort = config.get("reasoning_effort", "low")
+        template_kwargs = {
+            "chat_template": getattr(tokenizer, "chat_template", None) or text_tokenizer.chat_template,
+            "reasoning_effort": effort,
+        }
+        event(f"Muse Glimmer：使用原生對話模板，reasoning_effort={effort}")
 
     def strip_bos(text: str) -> str:
+        if is_muse:
+            return text.removeprefix(text_tokenizer.bos_token or "")
         if model_family == "multimodal":
             return text.removeprefix("<bos>")
         return text
 
-    empty_think = resolve_empty_think_mode(config)
+    # Muse 以收件者區分推理和答案，不會插入 Qwen 的空 think 區塊。
+    empty_think = "train" if is_muse else resolve_empty_think_mode(config)
     if empty_think == "strip":
         event("移除空 think 區塊：assistant 回合直接接內容，不教模型跳過思考")
     elif empty_think == "mask":
         event("遮罩空 think 區塊：保留在上下文但不計 loss，內容在已關閉的 think 之後學")
 
-    def render_postprocess(text: str) -> str:
-        text = strip_bos(text)
-        return strip_empty_think_blocks(text) if empty_think == "strip" else text
+    def render_chat(messages, tools=None):
+        kwargs = dict(template_kwargs)
+        if tools:
+            kwargs["tools"] = tools
+        if is_muse or dataset_format == "messages_json":
+            parse_tool_arguments(messages)
+        if is_muse:
+            return encode_muse_chat(text_tokenizer, messages, assistant_only=assistant_only, **kwargs)
+        text = strip_bos(tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=False, **kwargs
+        ))
+        return {"text": strip_empty_think_blocks(text) if empty_think == "strip" else text}
 
     if dataset_format == "sharegpt":
         dataset = standardize_sharegpt(dataset)
@@ -340,15 +413,7 @@ def main(config: dict) -> None:
             )
 
         def render_sharegpt(example):
-            return {
-                "text": render_postprocess(
-                    tokenizer.apply_chat_template(
-                        example[conversation_field],
-                        tokenize=False,
-                        add_generation_prompt=False,
-                    )
-                )
-            }
+            return render_chat(example[conversation_field])
 
         dataset = dataset.map(render_sharegpt, remove_columns=dataset.column_names)
     elif dataset_format == "messages":
@@ -356,19 +421,7 @@ def main(config: dict) -> None:
             raise ValueError("messages 格式需要 messages 欄位")
 
         def render_messages(example):
-            kwargs = {}
-            if "tools" in example and example.get("tools"):
-                kwargs["tools"] = json_tools(example["tools"])
-            return {
-                "text": render_postprocess(
-                    tokenizer.apply_chat_template(
-                        example["messages"],
-                        tokenize=False,
-                        add_generation_prompt=False,
-                        **kwargs,
-                    )
-                )
-            }
+            return render_chat(example["messages"], json_tools(example.get("tools")))
 
         dataset = dataset.map(render_messages, remove_columns=dataset.column_names)
     elif dataset_format == "messages_json":
@@ -413,31 +466,9 @@ def main(config: dict) -> None:
                 }
                 cleaned["role"] = message["role"]
                 cleaned["content"] = message.get("content") or ""
-                # 資料裡 tool call 的 arguments 是 JSON 字串，Qwen3.6 template
-                # 會對它 |items 展開，必須先解析成 dict。
-                for tool_call in cleaned.get("tool_calls", ()):
-                    function = tool_call.get("function") or {}
-                    if isinstance(function.get("arguments"), str):
-                        try:
-                            function["arguments"] = json.loads(function["arguments"])
-                        except json.JSONDecodeError:
-                            pass
                 messages.append(cleaned)
-            kwargs = {}
-            if has_tools:
-                tools = normalize_canonical_tools(example[tools_field])
-                if tools:
-                    kwargs["tools"] = tools
-            return {
-                "text": render_postprocess(
-                    tokenizer.apply_chat_template(
-                        messages,
-                        tokenize=False,
-                        add_generation_prompt=False,
-                        **kwargs,
-                    )
-                )
-            }
+            tools = normalize_canonical_tools(example[tools_field]) if has_tools else None
+            return render_chat(messages, tools)
 
         dataset = dataset.map(render_canonical, remove_columns=dataset.column_names)
     elif dataset_format == "text":
@@ -464,9 +495,13 @@ def main(config: dict) -> None:
                 if len(messages) < 2 or messages[-1].get("role") != "assistant":
                     return {"prompt": "", "completion": "", "valid": False}
                 tools = json_tools(payload.get("tools"))
-                kwargs = {"tools": tools} if tools else {}
+                kwargs = dict(template_kwargs)
+                if tools:
+                    kwargs["tools"] = tools
+                if is_muse:
+                    parse_tool_arguments(messages)
                 prompt = strip_bos(
-                    tokenizer.apply_chat_template(
+                    chat_tokenizer.apply_chat_template(
                         messages[:-1],
                         tokenize=False,
                         add_generation_prompt=True,
@@ -474,7 +509,7 @@ def main(config: dict) -> None:
                     )
                 )
                 full = strip_bos(
-                    tokenizer.apply_chat_template(
+                    chat_tokenizer.apply_chat_template(
                         messages,
                         tokenize=False,
                         add_generation_prompt=False,
@@ -555,7 +590,12 @@ def main(config: dict) -> None:
     )
     assert_flat_input_ids(trainer.train_dataset)
 
-    if config.get("assistant_only_loss", True) and not prompt_completion and dataset_format != "text":
+    if is_muse and dataset_format in chat_formats:
+        if not len(trainer.train_dataset):
+            raise ValueError("Muse 沒有可訓練的樣本，請檢查 Context 是否截掉了全部回答")
+        if assistant_only:
+            event("只對 Muse 原生模板標記的 assistant 回合計算 loss")
+    elif assistant_only and not prompt_completion and dataset_format != "text":
         if model_family == "multimodal":
             response_markers = ("<start_of_turn>user\n", "<start_of_turn>model\n")
         else:
@@ -567,7 +607,6 @@ def main(config: dict) -> None:
             response_part=response_markers[1],
         )
 
-    chat_formats = ("sharegpt", "messages", "messages_json")
     if empty_think == "mask" and dataset_format in chat_formats and model_family != "multimodal":
         marker = text_tokenizer("<|im_start|>assistant\n", add_special_tokens=False)["input_ids"]
         blanks = [

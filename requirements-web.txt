@@ -1,5 +1,7 @@
 fastapi==0.116.1
 uvicorn[standard]==0.35.0
 httpx==0.28.1
+huggingface-hub>=1.0
+pyarrow>=21.0
 pytest==8.4.1
 
