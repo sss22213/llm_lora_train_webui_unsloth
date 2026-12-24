@@ -345,6 +345,10 @@ button.is-busy::before { content: ""; display: inline-block; width: 11px; height
 .ds-chips { display: flex; flex-wrap: wrap; gap: 6px; max-height: 170px; overflow: auto; overflow-wrap: anywhere; }
 .ds-order { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
 .ds-order code { color: var(--ink-muted); }
+#dsSampling { border-top: 1px solid var(--hairline); padding-top: 16px; }
+#dsSampleInfo { gap: 5px; line-height: 1.5; }
+#dsSampleInfo small { font-size: 12px; color: var(--ink-subtle); }
+#dsSampleEstimate { font-weight: 500; font-variant-numeric: tabular-nums; }
 .ds-tag-options { display: flex; flex-wrap: wrap; gap: 8px; }
 .ds-tag-options .ds-check { flex: 1 1 165px; align-items: flex-start; }
 .ds-tag-options input { margin-top: 2px; }

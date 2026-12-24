@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Unsloth LoRA and QLoRA training workspace">
   <title>LoRA Forge</title>
-  <link rel="stylesheet" href="/static/styles.css?v=13">
+  <link rel="stylesheet" href="/static/styles.css?v=14">
 </head>
 <body>
   <header class="topbar">
@@ -157,7 +157,7 @@
                   <label class="field"><span>Learning rate</span><input type="number" name="learning_rate" min="0" max="1" step="0.000001" value="0.0002"></label>
                   <label class="field"><span>Warmup steps</span><input type="number" name="warmup_steps" min="0" value="10"></label>
                   <label class="field"><span>Max steps</span><input type="number" name="max_steps" min="0" value="100"><small>0 時改用 epochs</small></label>
-                  <label class="field"><span>Epochs</span><input type="number" name="num_train_epochs" min="0.01" step="0.1" value="1"></label>
+                  <label class="field"><span>Epochs</span><input type="number" name="num_train_epochs" min="0.01" step="0.01" value="1"></label>
                   <label class="field"><span>Log every</span><input type="number" name="logging_steps" min="1" value="5"></label>
                   <label class="field"><span>Save every</span><input type="number" name="save_steps" min="1" value="50"></label>
                   <label class="field"><span>Optimizer</span><select name="optim"><option value="adamw_8bit">AdamW 8-bit</option><option value="adamw_torch">AdamW Torch</option></select></label>
@@ -303,6 +303,39 @@
               </label>
               <label class="field"><span>驗證集比例（%）</span><input id="dsPercent" type="number" value="0" min="0" max="50" step="1" required></label>
               <label class="field"><span>分組欄位</span><select id="dsGroup" disabled></select></label>
+              <div class="fields two-col span-2" id="dsSampling">
+                <label class="field span-2" id="dsSampleMethod"><span>匯出抽樣方式</span>
+                  <select id="dsSampleMode">
+                    <option value="">全部匯出</option>
+                    <option value="balanced">平均抽樣</option>
+                    <option value="random">隨機抽樣</option>
+                    <option value="coverage">稀有標籤優先</option>
+                  </select>
+                </label>
+                <label class="field" hidden><span>樣本數量</span>
+                  <select id="dsSampleUnit">
+                    <option value="percent">依原始比例</option>
+                    <option value="count">固定訓練筆數</option>
+                  </select>
+                </label>
+                <label class="field" hidden><span>保留比例（%）</span>
+                  <input id="dsSamplePercent" type="number" min="0.000001" max="100" step="any" value="1" required>
+                </label>
+                <label class="field" hidden><span>訓練樣本數</span>
+                  <input id="dsSampleCount" type="number" min="1" max="9007199254740991" step="1" value="128000" required>
+                </label>
+                <label class="field" hidden><span>抽樣種子</span>
+                  <input id="dsSampleSeed" type="number" min="0" max="4294967295" step="1" value="3407" required>
+                </label>
+                <label class="field" hidden><span>每個標籤的目標筆數</span>
+                  <input id="dsSampleTagGoal" type="number" min="1" max="100" step="1" value="20" required>
+                </label>
+                <div class="field span-2" id="dsSampleInfo" hidden>
+                  <small id="dsSampleRule"></small>
+                  <small id="dsSampleBasis"></small>
+                  <strong id="dsSampleEstimate" aria-live="polite"></strong>
+                </div>
+              </div>
             </div>
           </section>
         </div>
@@ -317,6 +350,7 @@
               <button class="secondary" id="dsNext" aria-label="下一筆" disabled>→</button>
             </div>
           </div>
+          <small id="dsSamplePreview" hidden>前 5 筆僅供確認格式，匯出時才會抽樣。</small>
           <div class="ds-compare">
             <div><span>原始資料</span><pre id="dsBefore"></pre></div>
             <div><span>轉換結果</span><pre id="dsAfter"></pre></div>
@@ -437,7 +471,7 @@
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="/static/i18n.js?v=11" defer></script>
-  <script src="/static/datasets.js?v=2" defer></script>
+  <script src="/static/datasets.js?v=3" defer></script>
   <script src="/static/app.js?v=14" defer></script>
 </body>
 </html>

@@ -8,7 +8,7 @@ const datasetPage = (() => {
   const hub = { files: [], selected: new Set() };
   let source = local;
   let samples = [], columns = [], position = 0, jobs = [], templates = [];
-  let arrayColumns = [], targets = [];
+  let arrayColumns = [], targets = [], sourceRows = null;
   let previewVersion = 0, previewTimer, pollTimer, jobVersion = 0, hubVersion = 0;
   let ready = false, submitting = false;
   const selected = () => [...source.selected];
@@ -110,6 +110,60 @@ const datasetPage = (() => {
     }
   }
 
+  function readSampling() {
+    const mode = $("#dsSampleMode").value;
+    if (!mode) return null;
+    const unit = $("#dsSampleUnit").value;
+    const sampling = { mode, unit, seed: Number($("#dsSampleSeed").value) };
+    sampling[unit] = Number($(unit === "percent" ? "#dsSamplePercent" : "#dsSampleCount").value);
+    if (mode === "coverage") sampling.tag_goal = Number($("#dsSampleTagGoal").value);
+    return sampling;
+  }
+
+  function renderSampling() {
+    const canUseTags = ["pair", "expand"].includes($("#dsMode").value);
+    $("#dsSampleMode option[value=coverage]").disabled = !canUseTags;
+    if (!canUseTags && $("#dsSampleMode").value === "coverage") $("#dsSampleMode").value = "balanced";
+    const sampling = readSampling();
+    const percent = sampling?.unit === "percent";
+    $("#dsSampleMethod").classList.toggle("span-2", !sampling);
+    $("#dsSampleInfo").hidden = $("#dsSamplePreview").hidden = !sampling;
+    for (const [key, visible] of Object.entries({
+      Unit: !!sampling, Percent: percent, Count: sampling?.unit === "count",
+      Seed: !!sampling, TagGoal: sampling?.mode === "coverage",
+    })) {
+      const input = $("#dsSample" + key);
+      input.closest("label").hidden = !visible;
+      input.disabled = !visible || !columns.length;
+    }
+    if (!sampling) return;
+    const balanced = $("#dsMode").value === "expand"
+      ? t("先按輸入語言平分，再按來源檔案平分。樣本不足時會重新分配名額。")
+      : t("按來源檔案平分，樣本不足時會重新分配名額。");
+    $("#dsSampleRule").textContent = sampling.mode === "random"
+      ? t("每筆有效樣本都有相同機會被抽中，不重複抽取。")
+      : balanced + (sampling.mode === "coverage" ? " " + t("約一半訓練名額可優先保留稀有標籤，僅支援標籤陣列。目標筆數不保證達成。") : "");
+    $("#dsSampleBasis").textContent = percent
+      ? t("依展開、清理後的有效樣本計算，訓練集與驗證集各自保留相同比例。")
+      : t("指定訓練筆數，驗證集按相同比例縮減。超過可用筆數時全部保留。");
+    const estimate = $("#dsSampleEstimate");
+    estimate.textContent = "";
+    if (!sampling[sampling.unit] || !$("#dsPercent").checkValidity() || $("#dsSampling :invalid")) return;
+    const languages = $("#dsMode").value === "expand" ? $$("#dsLanguages input:checked").length : 1;
+    if (!languages) return;
+    if (sourceRows == null) {
+      estimate.textContent = percent
+        ? t("每 100 萬筆約保留 {n} 筆", { n: formatNumber(Math.max(1, Math.round(10000 * sampling.percent))) })
+        : t("最多保留 {n} 筆訓練樣本", { n: formatNumber(sampling.count) });
+      return;
+    }
+    const total = sourceRows * languages;
+    const fraction = percent ? sampling.percent / 100 : sampling.count / (total * (1 - Number($("#dsPercent").value) / 100));
+    estimate.textContent = t("預估共 {total} 筆，抽樣後約 {n} 筆（含驗證集）", {
+      total: formatNumber(total), n: formatNumber(Math.min(total, Math.max(1, Math.round(total * fraction)))),
+    });
+  }
+
   function readMapping() {
     const mode = $("#dsMode").value;
     let inputs = [$("#dsInput").value];
@@ -124,6 +178,8 @@ const datasetPage = (() => {
         a1111: $("#dsTags").checked, reasoning: $("#dsReasoning").value });
     }
     if (mode === "messages") mapping.tools = $("#dsTools").value;
+    const sampling = readSampling();
+    if (sampling) mapping.sampling = sampling;
     return mapping;
   }
 
@@ -146,6 +202,7 @@ const datasetPage = (() => {
     $("#dsMapping").querySelectorAll("input,select,textarea").forEach((element) => {
       if (element.id !== "dsGroup") element.disabled = !columns.length;
     });
+    renderSampling();
   }
 
   function setMapping(mapping) {
@@ -164,6 +221,13 @@ const datasetPage = (() => {
     renderTargets();
     $("#dsPercent").value = mapping.validation_percent || 0;
     $("#dsGroup").value = mapping.group_by || (columns.includes("id") ? "id" : "");
+    const sampling = mapping.sampling || {};
+    $("#dsSampleMode").value = sampling.mode || "";
+    $("#dsSampleUnit").value = sampling.unit || "percent";
+    $("#dsSamplePercent").value = sampling.percent ?? 1;
+    $("#dsSampleCount").value = sampling.count ?? 128000;
+    $("#dsSampleSeed").value = sampling.seed ?? 3407;
+    $("#dsSampleTagGoal").value = sampling.tag_goal ?? 20;
     $$("#dsLanguages input").forEach((input) => { input.checked = mapping.inputs.includes(input.value); });
     showMode();
   }
@@ -211,6 +275,7 @@ const datasetPage = (() => {
     clearTimeout(previewTimer);
     const files = [...local.selected];
     ready = false;
+    sourceRows = null;
     position = 0;
     samples = [];
     errorText();
@@ -223,6 +288,7 @@ const datasetPage = (() => {
       const result = await post("/preview", { files });
       if (version !== previewVersion) return;
       samples = result.samples;
+      sourceRows = result.source_rows ?? null;
       if (JSON.stringify(result.columns) !== JSON.stringify(columns)) {
         setColumns(result.columns, result.array_columns);
       } else if (JSON.stringify(result.array_columns) !== JSON.stringify(arrayColumns)) {
@@ -248,6 +314,10 @@ const datasetPage = (() => {
     renderPreview();
     if (!columns.length || !local.selected.size) return;
     const mapping = readMapping();
+    if ($("#dsSampling :invalid")) {
+      errorText(t("請檢查抽樣比例、筆數與種子"));
+      return;
+    }
     if (!mapping.inputs.length || mapping.targets?.length === 0 || !$("#dsPercent").checkValidity()) {
       errorText(t("請檢查欄位與驗證集比例"));
       return;
@@ -330,16 +400,36 @@ const datasetPage = (() => {
     toast(t("已帶入資料集，請確認訓練設定"));
   }
 
+  function conversionDetails(p, sampling) {
+    const parts = [];
+    if (sampling) {
+      const method = { balanced: t("平均抽樣"), random: t("隨機抽樣"), coverage: t("稀有標籤優先") }[sampling.mode];
+      const amount = sampling.unit === "percent" ? sampling.percent + "%" : "train " + formatNumber(sampling.count);
+      parts.push(method + " " + amount, t("抽樣種子") + " " + sampling.seed);
+    }
+    if (p.phase === "counting") {
+      parts.push(t("正在統計有效樣本，已讀取 {n} 筆", { n: formatNumber(p.rows) }));
+    } else {
+      parts.push(t("讀取 {rows} 筆", { rows: formatNumber(p.rows || 0) }));
+      if (p.phase === "sampling") parts.push(t("正在抽樣"));
+      if (p.phase === "done") parts.push(t("保留筆數 / 有效筆數"));
+      const totals = p.phase === "done" ? p.available : p.targets;
+      for (const split of ["train", "validation"]) {
+        if (totals && !totals[split]) continue;
+        parts.push(split + " " + formatNumber(p[split] || 0) + (totals ? " / " + formatNumber(totals[split]) : ""));
+      }
+      if (p.skipped) parts.push(t("略過 {n} 筆空輸出", { n: formatNumber(p.skipped) }));
+    }
+    return parts.join(" · ");
+  }
+
   function renderJobs() {
     const statuses = { ...thinkStatusNames, cancelling: "取消中" };
     $("#dsJobs").innerHTML = jobs.map((job) => {
       const p = job.progress;
       const conversion = job.kind === "convert";
       const done = job.status === "completed";
-      const details = conversion
-        ? t("讀取 {rows} 筆", { rows: formatNumber(p.rows || 0) }) + ` · train ${formatNumber(p.train || 0)} · validation ${formatNumber(p.validation || 0)}`
-          + (p.skipped ? " · " + t("略過 {n} 筆空輸出", { n: formatNumber(p.skipped) }) : "")
-        : formatBytes(p.bytes) + " / " + formatBytes(p.total);
+      const details = conversion ? conversionDetails(p, job.sampling) : formatBytes(p.bytes) + " / " + formatBytes(p.total);
       const fields = Object.entries(p.fields || {});
       const stats = fields.map(([name, count]) => {
         const ratio = fields.length > 1 ? ` (${(count * 100 / (p.train + p.validation)).toFixed(1)}%)` : "";
@@ -487,6 +577,7 @@ const datasetPage = (() => {
 
   function render() {
     renderFiles();
+    renderSampling();
     renderPreview();
     renderJobs();
   }

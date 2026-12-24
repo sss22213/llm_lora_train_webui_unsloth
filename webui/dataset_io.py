@@ -14,6 +14,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .dataset_sampling import Sampling, SamplingPlan
+
 
 SUFFIXES = (".jsonl", ".jsonl.gz", ".parquet", ".csv")
 
@@ -71,6 +73,7 @@ class Mapping(BaseModel):
     remove_empty_tags: bool = False
     validation_percent: int = Field(default=0, ge=0, le=50)
     group_by: str = ""
+    sampling: Sampling | None = None
 
     @model_validator(mode="after")
     def check_mapping(self):
@@ -86,6 +89,8 @@ class Mapping(BaseModel):
             raise ValueError("請選擇輸出欄位")
         if self.validation_percent and not self.group_by:
             raise ValueError("切分驗證集需要分組欄位")
+        if self.sampling and self.sampling.mode == "coverage" and self.mode not in ("pair", "expand"):
+            raise ValueError("稀有標籤優先僅適用於問答或多語言展開")
         return self
 
     @property
@@ -105,14 +110,14 @@ class Conversion(OutputRequest):
     mapping: Mapping
 
 
-def read_rows(path: Path):
+def read_rows(path: Path, columns=None):
     """Keep the working set independent of the number of shards/rows."""
     suffix = path.suffix.lower()
     if suffix == ".parquet":
         import pyarrow.parquet as pq
 
         with pq.ParquetFile(path) as parquet:
-            for batch in parquet.iter_batches(batch_size=256):
+            for batch in parquet.iter_batches(batch_size=256, columns=columns):
                 yield from batch.to_pylist()
         return
     opener = gzip.open if suffix == ".gz" else open
@@ -131,11 +136,11 @@ def read_rows(path: Path):
                     yield json.loads(line)
 
 
-def rows(root: Path, files: list[str]):
+def rows(root: Path, files: list[str], columns=None):
     for name in files:
         number = 1
         try:
-            for row in read_rows(source_path(root, name)):
+            for row in read_rows(source_path(root, name), columns):
                 if not isinstance(row, dict):
                     raise ValueError("每筆資料必須是物件")
                 yield name, number, row
@@ -158,7 +163,7 @@ def array(value, field: str) -> list:
     return value
 
 
-def merged_answer(row: dict, mapping: Mapping) -> str | None:
+def merged_tags(row: dict, mapping: Mapping) -> list[str] | None:
     """Merge outputs in selection order. Legacy single-target mappings keep their defaults."""
     fields = mapping.targets or [mapping.target]
     tags = []
@@ -181,7 +186,7 @@ def merged_answer(row: dict, mapping: Mapping) -> str | None:
                 if mapping.a1111:
                     tag = tag.replace("_", " ").replace("(", r"\(").replace(")", r"\)")
                 tags.append(tag)
-        elif mapping.a1111:
+        elif mapping.a1111 or (mapping.sampling and mapping.sampling.mode == "coverage"):
             raise ValueError(f"需要字串陣列：{field}")
         else:
             tags.append(as_text(value, field))
@@ -194,10 +199,10 @@ def merged_answer(row: dict, mapping: Mapping) -> str | None:
         raise ValueError("缺少輸出內容")
     if mapping.dedupe_tags:
         tags = list(dict.fromkeys(tags))
-    return mapping.separator.join(tags)
+    return tags
 
 
-def convert_row(row: dict, mapping: Mapping):
+def convert_row(row: dict, mapping: Mapping, *, output_tags=None):
     """Yield one sample per input language, sharing the same merged answer."""
     key = mapping.inputs[0]
     value = row.get(key)
@@ -226,11 +231,13 @@ def convert_row(row: dict, mapping: Mapping):
         target = row.get(mapping.target)
         yield key, {"prompt": as_text(value, key), "completion": as_text(target, mapping.target)}
         return
-    answer = merged_answer(row, mapping)
-    if answer is None:
+    tags = merged_tags(row, mapping)
+    if tags is None:
         return
+    if output_tags is not None:
+        output_tags.extend(tags)
 
-    assistant = {"role": "assistant", "content": answer}
+    assistant = {"role": "assistant", "content": mapping.separator.join(tags)}
     if mapping.reasoning and row.get(mapping.reasoning) is not None:
         assistant["reasoning_content"] = row[mapping.reasoning]
     prefix = [{"role": "system", "content": mapping.system}] if mapping.system else []
@@ -244,7 +251,8 @@ def convert_row(row: dict, mapping: Mapping):
         yield field, {"messages": [*prefix, {"role": "user", "content": text}, assistant]}
 
 
-def map_sample(name: str, number: int, row: dict, mapping: Mapping):
+def mapped_examples(name: str, number: int, row: dict, mapping: Mapping, *, collect_tags=False):
+    """Use identical grouping and eligibility rules for counting, preview and export."""
     try:
         split = "train"
         if mapping.validation_percent:
@@ -252,10 +260,35 @@ def map_sample(name: str, number: int, row: dict, mapping: Mapping):
             bucket = int.from_bytes(hashlib.blake2s(group.encode(), digest_size=4).digest(), "big") % 100
             if bucket < mapping.validation_percent:
                 split = "validation"
-        for field, sample in convert_row(row, mapping):
-            yield split, field, json.dumps(sample, ensure_ascii=False, allow_nan=False)
+        tags = [] if collect_tags and split == "train" else None
+        for field, sample in convert_row(row, mapping, output_tags=tags):
+            yield split, field, sample, tags
     except (ValueError, TypeError) as exc:
         raise ValueError(f"{name} 第 {number} 筆：{exc}") from exc
+
+
+def map_sample(name: str, number: int, row: dict, mapping: Mapping, plan: SamplingPlan | None = None):
+    for split, field, sample, _ in mapped_examples(name, number, row, mapping):
+        if plan and not plan.accept(name, split, field):
+            # A valid example outside the sample is not an empty output.
+            yield split, field, None
+            continue
+        try:
+            yield split, field, json.dumps(sample, ensure_ascii=False, allow_nan=False)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"{name} 第 {number} 筆：{exc}") from exc
+
+
+def parquet_row_count(root: Path, files: list[str]) -> int | None:
+    """Use only footers for the initial estimate. Keep previews bounded."""
+    if len(files) > 256 or not all(name.lower().endswith(".parquet") for name in files):
+        return None
+    import pyarrow.parquet as pq
+
+    try:
+        return sum(pq.read_metadata(source_path(root, name)).num_rows for name in files)
+    except (OSError, ValueError):
+        return None
 
 
 def preview(root: Path, request: PreviewRequest) -> dict:
@@ -273,19 +306,43 @@ def preview(root: Path, request: PreviewRequest) -> dict:
                         "truncated": len(before) > 32768, "outputs": after})
     if not samples:
         raise ValueError("沒有可轉換的資料")
-    return {"columns": list(columns), "array_columns": list(array_columns), "samples": samples}
+    result = {"columns": list(columns), "array_columns": list(array_columns), "samples": samples}
+    if request.mapping is None:
+        result["source_rows"] = parquet_row_count(root, request.files)
+    return result
 
 
 def convert(root: Path, request: Conversion, destination: Path, progress) -> None:
     counts = {"rows": 0, "train": 0, "validation": 0, "fields": {}}
+    mapping = request.mapping
+    columns = None
+    plan = None
+    if mapping.sampling:
+        plan = SamplingPlan(mapping.sampling)
+        # Avoid decoding large unused Parquet columns during both passes.
+        columns = sorted(set(mapping.inputs + (mapping.targets or []) + [
+            mapping.target, mapping.group_by, mapping.reasoning, mapping.tools]) - {""})
+        collect_tags = mapping.sampling.mode == "coverage"
+        scanned = 0
+        for name, number, row in rows(root, request.files, columns):
+            if scanned % 256 == 0:
+                progress(phase="counting", rows=scanned, file=name)
+            for split, field, _, tags in mapped_examples(name, number, row, mapping, collect_tags=collect_tags):
+                plan.observe(name, number, split, field, tags)
+            scanned += 1
+        progress(phase="counting", rows=scanned)
+        counts.update(phase="sampling", source_rows=scanned, **plan.prepare())
+
     with ExitStack() as stack:
         streams = {}
-        for name, number, row in rows(root, request.files):
+        for name, number, row in rows(root, request.files, columns):
             if counts["rows"] % 256 == 0:
                 progress(**counts, file=name)
             emitted = False
-            for split, field, line in map_sample(name, number, row, request.mapping):
+            for split, field, line in map_sample(name, number, row, mapping, plan):
                 emitted = True
+                if line is None:
+                    continue
                 if split not in streams:
                     streams[split] = stack.enter_context((destination / f"{split}.jsonl").open("x", encoding="utf-8"))
                 streams[split].write(line + "\n")
@@ -294,6 +351,12 @@ def convert(root: Path, request: Conversion, destination: Path, progress) -> Non
             if not emitted:
                 counts["skipped"] = counts.get("skipped", 0) + 1
             counts["rows"] += 1
+    if plan:
+        if plan.positions != plan.sizes or counts["rows"] != scanned or any(
+            counts[split] != target for split, target in counts["targets"].items()
+        ):
+            raise ValueError("抽樣期間來源資料有變動，請重新轉換")
+        counts["phase"] = "done"
     progress(**counts)
     if not counts["train"]:
         raise ValueError("訓練集沒有樣本，請檢查資料與切分比例")

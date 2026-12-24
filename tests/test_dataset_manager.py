@@ -2,6 +2,7 @@ import gzip
 import json
 import threading
 import time
+from collections import Counter
 from types import SimpleNamespace
 
 import httpx
@@ -176,6 +177,92 @@ def test_grouping_is_stable_across_shards_and_languages(workspace):
     assert len(set.union(*groups)) == 100
 
 
+def test_balanced_percentage_counts_eligible_conversations_and_redistributes(workspace):
+    root, client, _ = workspace
+    for name, size in (("a", 4), ("b", 15)):
+        write(root / f"{name}.jsonl", *[
+            {"en": f"en-{name}-{i}", "ja": f"ja-{name}-{i}" if i or name == "b" else "", "tags": ["cat"]}
+            for i in range(size)
+        ], {"en": "skip", "ja": "skip", "tags": [" "]})
+    request = {"files": ["a.jsonl", "b.jsonl"], "output_name": "balanced", "mapping": {
+        "mode": "expand", "inputs": ["en", "ja"], "target": "tags", "remove_empty_tags": True,
+        "sampling": {"mode": "balanced", "unit": "percent", "percent": 52.8},
+    }}
+    assert client.post("convert", json=request).status_code == 202
+    job = wait(client)
+    assert job["status"] == "completed"
+    stats = job["progress"]
+    assert stats["available"] == {"train": 37, "validation": 0}
+    assert stats["rows"] == 21 and stats["skipped"] == 2
+    assert stats["fields"] == {"en": 10, "ja": 10}
+    lines = (root / "balanced/train.jsonl").read_text().splitlines()
+    assert len(set(lines)) == len(lines) == 20
+    assert Counter(json.loads(line)["messages"][0]["content"][:4] for line in lines) == {
+        "en-a": 4, "ja-a": 3, "en-b": 6, "ja-b": 7,
+    }
+
+
+def test_sample_reproducibility_rounding_and_limits(workspace):
+    root, client, _ = workspace
+    write(root / "in.jsonl", *[{"text": str(i)} for i in range(20)])
+
+    def sample(name, **settings):
+        request = {"files": ["in.jsonl"], "output_name": name, "mapping": {
+            "mode": "text", "inputs": ["text"], "sampling": {"mode": "random", **settings}
+        }}
+        assert client.post("convert", json=request).status_code == 202
+        assert wait(client)["status"] == "completed"
+        return (root / name / "train.jsonl").read_text().splitlines()
+
+    result = sample("one", percent=12.5, seed=0)
+    assert len(result) == 3
+    assert result == sample("two", unit="count", count=3, seed=0)
+    assert result != sample("three", percent=12.5, seed=1)
+    assert len(sample("tiny", percent=0.001)) == 1
+    assert len(sample("all", unit="count", count=30)) == 20
+
+
+def test_rare_tags_and_balanced_sampling_preserve_the_same_validation_set(workspace):
+    root, client, _ = workspace
+    write(root / "input.jsonl", *[
+        # The stable id split puts 0 in validation and 1 in training.
+        {"id": i, "ja": f"ja-{i}", "en": f"en-{i}", "character": ["rare_tag"] if i == 1 else [],
+         "tags": ["cat", "cat", " "]} for i in range(300)
+    ])
+    results = {}
+    for mode in ("balanced", "coverage"):
+        request = {"files": ["input.jsonl"], "output_name": mode, "mapping": {
+            "mode": "expand", "inputs": ["ja", "en"], "targets": ["character", "tags"], "a1111": True,
+            "dedupe_tags": True, "remove_empty_tags": True, "group_by": "id", "validation_percent": 20,
+            "sampling": {"mode": mode, "unit": "count", "count": 40, "tag_goal": 2},
+        }}
+        assert client.post("convert", json=request).status_code == 202
+        job = wait(client)
+        assert job["status"] == "completed"
+        stats = job["progress"]
+        assert stats["train"] == 40
+        assert stats["validation"] == round(40 * stats["available"]["validation"] / stats["available"]["train"])
+        results[mode] = {}
+        for split in ("train", "validation"):
+            lines = (root / mode / f"{split}.jsonl").read_text().splitlines()
+            results[mode][split] = [json.loads(line)["messages"] for line in lines]
+        train, validation = results[mode].values()
+        assert Counter(pair[0]["content"][:2] for pair in train) == {"ja": 20, "en": 20}
+        assert {p[0]["content"][3:] for p in train}.isdisjoint(p[0]["content"][3:] for p in validation)
+    assert results["coverage"]["validation"] == results["balanced"]["validation"]
+    assert any(pair[-1]["content"] == "rare tag, cat" for pair in results["coverage"]["train"])
+
+
+@pytest.mark.parametrize("invalid", [
+    {"percent": 0}, {"percent": 100.1}, {"unit": "count", "count": 0}, {"seed": -1},
+    {"mode": "coverage"}, {"unit": "rows"}, {"tag_goal": 0},
+])
+def test_invalid_sampling(workspace, invalid):
+    _, client, _ = workspace
+    mapping = {"mode": "text", "inputs": ["text"], "sampling": {"mode": "random", **invalid}}
+    assert client.post("preview", json={"files": ["a.jsonl"], "mapping": mapping}).status_code == 422
+
+
 @pytest.mark.parametrize("config,row,expected", [
     (dict(mode="pair", inputs=["instruction", "input"], target="out", reasoning="why"),
      dict(instruction="I", input="there", why="because", out="OK"),
@@ -233,6 +320,40 @@ def test_parquet_and_runner_load_dataset(workspace):
     hf = pytest.importorskip("datasets")
     train = hf.load_dataset(job["output_directory"], split="train", cache_dir=str(root.parent / "cache"))
     assert len(train) == job["progress"]["train"] < 100
+
+
+def test_sampling_parquet_estimate_and_cancellation(workspace, monkeypatch):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    root, client, _ = workspace
+    files = ["one.parquet", "two.parquet"]
+    for name in files:
+        pq.write_table(pa.table({"text": [str(i) for i in range(500)], "extra": range(500)}), root / name)
+    preview = client.post("preview", json={"files": files}).json()
+    assert preview["source_rows"] == 1000 and len(preview["samples"]) == 5
+    request = {"files": files, "output_name": "sample", "mapping": {
+        "mode": "text", "inputs": ["text"], "sampling": {"mode": "balanced", "percent": 1},
+    }}
+    assert client.post("convert", json=request).status_code == 202
+    assert wait(client)["progress"]["train"] == 10
+
+    from webui.dataset_sampling import SamplingPlan
+    started, release = threading.Event(), threading.Event()
+    observe = SamplingPlan.observe
+
+    def slow_observe(self, *args):
+        started.set()
+        release.wait(5)
+        return observe(self, *args)
+
+    monkeypatch.setattr(SamplingPlan, "observe", slow_observe)
+    job = client.post("convert", json={**request, "output_name": "cancel"}).json()
+    assert started.wait(3)
+    assert client.get("jobs").json()[0]["progress"]["phase"] == "counting"
+    assert client.post(f"jobs/{job['id']}/cancel").status_code == 200
+    release.set()
+    assert wait(client)["status"] == "cancelled"
+    assert not (root / "cancel").exists() and not list(root.glob(".dataset-*"))
 
 
 def test_confined_paths_and_validation(workspace):

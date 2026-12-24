@@ -142,6 +142,8 @@ class DatasetManager:
                 "format": request.mapping.dataset_format if converting else None,
                 "progress": {}, "error": None,
             }
+            if converting and request.mapping.sampling:
+                job["sampling"] = request.mapping.sampling.model_dump()
             self._save(job)
             self.jobs[job["id"]] = job
             threading.Thread(target=self._run, args=(job, request, destination), daemon=True).start()
